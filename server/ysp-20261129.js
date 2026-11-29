@@ -3,9 +3,9 @@
   "declarationVersion": 1,
   "manifest": {
     "id": "ysp-live",
-    "name": "YSP Live v20261124",
-    "version": "v20261124",
-    "apiVersion": 2,
+    "name": "YSP Live v20261129",
+    "version": "v20261129",
+    "apiVersion": 3,
     "externalXMLTV": [
       "https://epg.zsdc.eu.org/t.xml.gz",
       "https://epg.pw/xmltv/epg_CN.xml.gz"
@@ -223,7 +223,10 @@
             jceCooldown = new Map(),
             deviceIDs = Object.assign({}, device.liveIDs),
             mediaTokens = new Map(),
-            MEDIA_TOKEN_TTL = 90000;
+            MEDIA_TOKEN_TTL = 90000,
+            LIVE_TIMESHIFT_HOLDBACK = 35,
+            LIVE_TIMESHIFT_SPAN = 45,
+            LIVE_TIMESHIFT_TTL = 12;
         let host,
             directoryTask = null,
             directoryRetryAt = 0;
@@ -495,6 +498,18 @@
                 resolutionVerified: false,
             });
         }
+        // 直播票据（playbacktime=0）在 Android 平台会被直播 CDN 直接 403，同一张票据在
+        // tlivecloud 时移窗口（playbacktime=now-N）却可用：返回约 5 个分片、落后直播约半分钟。
+        // 直播因此改走“时移窗口 + 周期换窗”，宿主按 expiresAt 调 refresh 取下个窗口。
+        async function resolveBKLive(channel) {
+            const start = Math.floor(host.now() / 1000) - LIVE_TIMESHIFT_HOLDBACK;
+            const r = await resolveBKCatchup(channel, start);
+            r.source = "BK live";
+            r.timeshift = true;
+            r.window = { start: start, end: start + LIVE_TIMESHIFT_SPAN };
+            r.expiresAt = host.now() / 1000 + LIVE_TIMESHIFT_TTL;
+            return r;
+        }
         async function resolveJCELive(channel) {
             const now = Math.floor(host.now() / 1000),
                 end = now + 900;
@@ -551,7 +566,7 @@
                     if (!channels.catchup.has(channel.id)) throw error("JCE is unavailable for this channel", 422);
                     const now = Math.floor(host.now() / 1000);
                     result = await jce.resolve(channel, now - 300, now);
-                } else if (source === "bk") result = await resolveBK(channel);
+                } else if (source === "bk") result = await resolveBKLive(channel);
                 else if (source === "device") result = await device.resolve(channel, q.rate || "36p", deviceLiveId(channel));
                 else if (deviceLiveId(channel) && !channels.forceBK.has(channel.id)) {
                     try {
@@ -568,7 +583,7 @@
                             (e.businessCode ?? "none"),
                         );
                         // 云端 400/冷却只说明 device 通道暂不可用，BK 票据仍可正常取流，继续兜底。
-                        result = await resolveBK(channel);
+                        result = await resolveBKLive(channel);
                         result.fallback = {
                             from: "device",
                             stage: e.stage || "device",
@@ -588,7 +603,7 @@
                     } catch (e) {
                         jceCooldown.set(channel.id, host.now() + 300000);
                         host.log("JCE fallback channel=" + channel.id + " stage=jce");
-                        result = await resolveBK(channel);
+                        result = await resolveBKLive(channel);
                         result.fallback = {
                             from: "JCE",
                             stage: "jce",
@@ -597,7 +612,7 @@
                         };
                     }
                 } else {
-                    result = await resolveBK(channel);
+                    result = await resolveBKLive(channel);
                     if (channels.catchup.has(channel.id) && (jceCooldown.get(channel.id) || 0) > host.now())
                         result.fallback = {
                             from: "JCE",
@@ -674,12 +689,17 @@
                     expiresAt: raw.expiresAt,
                     refresh: async () => {
                         let next;
-                        if (raw.liveWindow && raw.source === "BK catchup") {
-                            // 回看窗口随播放时间前移，保持分片序列号连续。
+                        if (raw.liveWindow && (raw.source === "BK catchup" || raw.timeshift)) {
+                            // 窗口随播放时间前移，保持分片序列号连续；直播时移窗口同时续期。
                             const elapsed = Math.max(0, Math.floor((h.now() - raw.startedAt) / 1000));
                             next = await resolveBKCatchup(channel, raw.window.start + elapsed);
                             next.liveWindow = raw.liveWindow;
                             next.window = raw.window;
+                            if (raw.timeshift) {
+                                next.source = "BK live";
+                                next.timeshift = true;
+                                next.expiresAt = h.now() / 1000 + LIVE_TIMESHIFT_TTL;
+                            }
                         } else if (raw.liveWindow) next = await refreshJCELive(channel);
                         else
                             next = await resolveSource(
