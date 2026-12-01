@@ -3,8 +3,8 @@
   "declarationVersion": 1,
   "manifest": {
     "id": "ysp-live",
-    "name": "YSP Live v20261129",
-    "version": "v20261129",
+    "name": "YSP Live v20261201",
+    "version": "v20261201",
     "apiVersion": 3,
     "externalXMLTV": [
       "https://epg.zsdc.eu.org/t.xml.gz",
@@ -175,7 +175,7 @@
  *   ② BK 协议     createBKProtocol      BK 签名（cKey / TEA）与直播解析，兜底来源
  *   ③ Device 协议 createDeviceProtocol  电视投屏设备协议（设备身份、注册、心跳、VDN 签名）
  *   ④ JCE 协议    createJCEProtocol     JCE/QMF 二进制协议（直播窗口与回看）
- *   ⑤ 频道表      createChannelTable    频道数据、别名、回看频道、固定走 BK 的频道
+ *   ⑤ 频道表      createChannelTable    频道数据、别名、回看频道
  *
  *   ②～⑤ 是脚本内部模块，只给 ① 使用；宿主不会直接调用它们。
  *
@@ -510,6 +510,31 @@
             r.expiresAt = host.now() / 1000 + LIVE_TIMESHIFT_TTL;
             return r;
         }
+        // 官方 liveinfo 直播：与 BK 同一套 TVK 协议、同一时移窗口，只是主机不同。
+        async function resolveLiveinfoCatchup(channel, start) {
+            const r = await bk.resolveLiveinfo(channel, start);
+            if (!r.ok) throw error(r.error, 502);
+            const candidates = (r.candidates || [])
+                .slice()
+                .sort((a, b) => (/bktlivecloud-playback-cdn/i.test(a) ? 1 : 0) - (/bktlivecloud-playback-cdn/i.test(b) ? 1 : 0));
+            return Object.assign({}, r, {
+                url: candidates[0] || r.url,
+                candidates: candidates,
+                source: "liveinfo live",
+                startedAt: host.now(),
+                expiresAt: host.now() / 1000 + 300,
+                liveWindow: { playlistSegments: 6, holdbackSegments: 0, minPollSeconds: 6 },
+                resolutionVerified: false,
+            });
+        }
+        async function resolveLiveinfoLive(channel) {
+            const start = Math.floor(host.now() / 1000) - LIVE_TIMESHIFT_HOLDBACK;
+            const r = await resolveLiveinfoCatchup(channel, start);
+            r.timeshift = true;
+            r.window = { start: start, end: start + LIVE_TIMESHIFT_SPAN };
+            r.expiresAt = host.now() / 1000 + LIVE_TIMESHIFT_TTL;
+            return r;
+        }
         async function resolveJCELive(channel) {
             const now = Math.floor(host.now() / 1000),
                 end = now + 900;
@@ -537,7 +562,7 @@
             await ensureDirectory();
             const window = windowQuery(q, Math.floor(host.now() / 1000));
             if (window && !channels.catchup.has(channel.id)) throw error("Catchup is unavailable for this channel", 422);
-            if (window && source === "device") throw error("Catchup requires JCE or BK source", 422);
+            if (window && source === "device") throw error("Catchup requires the BK source", 422);
             const key =
                 channel.id +
                 "|" +
@@ -551,8 +576,7 @@
                 !force &&
                 saved &&
                 saved.until > host.now() / 1000 &&
-                saved.result.expiresAt > host.now() / 1000 + 5 &&
-                !(source === "auto" && saved.result.liveWindow && (jceCooldown.get(channel.id) || 0) > host.now())
+                saved.result.expiresAt > host.now() / 1000 + 5
             )
                 return saved.result;
             if (pending.has(key)) return pending.get(key);
@@ -562,13 +586,10 @@
                 if (window) {
                     if (!channels.catchup.has(channel.id)) throw error("Catchup is unavailable for this channel", 422);
                     result = await resolveBKCatchup(channel, window.start);
-                } else if (source === "jce") {
-                    if (!channels.catchup.has(channel.id)) throw error("JCE is unavailable for this channel", 422);
-                    const now = Math.floor(host.now() / 1000);
-                    result = await jce.resolve(channel, now - 300, now);
-                } else if (source === "bk") result = await resolveBKLive(channel);
+                } else if (source === "jce") result = await resolveLiveinfoLive(channel);
+                else if (source === "bk") result = await resolveBKLive(channel);
                 else if (source === "device") result = await device.resolve(channel, q.rate || "36p", deviceLiveId(channel));
-                else if (deviceLiveId(channel) && !channels.forceBK.has(channel.id)) {
+                else if (deviceLiveId(channel)) {
                     try {
                         result = await device.resolve(channel, q.rate || "36p", deviceLiveId(channel));
                     } catch (e) {
@@ -597,29 +618,33 @@
                                 .slice(0, 200),
                         };
                     }
-                } else if (channels.catchup.has(channel.id) && (jceCooldown.get(channel.id) || 0) <= host.now()) {
+                } else {
+                    // 官方 liveinfo 是卫视直播主路；改走它是因为 JCE 直播通道已死（返回码 0、无地址）。
                     try {
-                        result = await resolveJCELive(channel);
+                        result = await resolveLiveinfoLive(channel);
                     } catch (e) {
-                        jceCooldown.set(channel.id, host.now() + 300000);
-                        host.log("JCE fallback channel=" + channel.id + " stage=jce");
+                        host.log(
+                            "LIVEINFO fallback channel=" +
+                            channel.id +
+                            " stage=" +
+                            (e.stage || "liveinfo") +
+                            " code=" +
+                            (e.code ?? "none") +
+                            " business=" +
+                            (e.businessCode ?? "none"),
+                        );
                         result = await resolveBKLive(channel);
                         result.fallback = {
-                            from: "JCE",
-                            stage: "jce",
-                            retryAt: host.now() / 1000 + 300,
-                            reason: "JCE live window unavailable",
+                            from: "liveinfo",
+                            stage: e.stage || "liveinfo",
+                            code: e.code ?? null,
+                            businessCode: e.businessCode ?? null,
+                            retryAt: host.now() / 1000 + 30,
+                            reason: String(e.message)
+                                .replace(/https?:\/\/[^\s]+/g, "[URL]")
+                                .slice(0, 200),
                         };
                     }
-                } else {
-                    result = await resolveBKLive(channel);
-                    if (channels.catchup.has(channel.id) && (jceCooldown.get(channel.id) || 0) > host.now())
-                        result.fallback = {
-                            from: "JCE",
-                            stage: "jce",
-                            retryAt: jceCooldown.get(channel.id) / 1000,
-                            reason: "JCE live window cooling down",
-                        };
                 }
                 if (window) result.window = window;
                 result.channel = { id: channel.id, name: channel.name };
@@ -637,39 +662,10 @@
             return task;
         }
         // ---- resolve：播放 / 回看解析 ----
-        function needsUncachedJCE(channel, q) {
-            const source = q.source || "auto";
-            if (!["auto", "device", "bk", "jce"].includes(source)) return false;
-            let window = null;
-            try { window = windowQuery(q, Math.floor(host.now() / 1000)); } catch (_) { return false; }
-            if (window) return false; // 回看已改走 BK，不再占用 JCE 的交互配额
-            const usesJCE = source === "jce" || (
-                source === "auto" &&
-                !(deviceLiveId(channel) && !channels.forceBK.has(channel.id)) &&
-                channels.catchup.has(channel.id) &&
-                (jceCooldown.get(channel.id) || 0) <= host.now()
-            );
-            if (!usesJCE || !channels.catchup.has(channel.id)) return false;
-            const key = channel.id + "|" + source + "|" + (q.rate || "36p") + "|" + (window ? window.start + ":" + window.end : "live");
-            if (pending.has(key)) return false;
-            const saved = cache.get(key);
-            if (
-                saved &&
-                saved.until > host.now() / 1000 &&
-                saved.result.expiresAt > host.now() / 1000 + 5 &&
-                !(source === "auto" && saved.result.liveWindow && (jceCooldown.get(channel.id) || 0) > host.now())
-            )
-                return false;
-            return true;
-        }
         async function resolvePlayback(request, h) {
             const channel = channels.find(request.channelID);
             if (!channel) throw error("Unknown channel", 404);
             const q = request.query || {};
-            if (request.playbackOwner) {
-                const ticket = jce.supersedeInteractive();
-                if (needsUncachedJCE(channel, q)) await jce.waitInteractiveGate(ticket);
-            }
             const raw = await resolveSource(channel, q);
             const key = channel.id + "|" + JSON.stringify(q);
             let media = mediaCache.get(key);
@@ -692,11 +688,14 @@
                         if (raw.liveWindow && (raw.source === "BK catchup" || raw.timeshift)) {
                             // 窗口随播放时间前移，保持分片序列号连续；直播时移窗口同时续期。
                             const elapsed = Math.max(0, Math.floor((h.now() - raw.startedAt) / 1000));
-                            next = await resolveBKCatchup(channel, raw.window.start + elapsed);
+                            next =
+                                raw.source === "liveinfo live"
+                                    ? await resolveLiveinfoCatchup(channel, raw.window.start + elapsed)
+                                    : await resolveBKCatchup(channel, raw.window.start + elapsed);
                             next.liveWindow = raw.liveWindow;
                             next.window = raw.window;
                             if (raw.timeshift) {
-                                next.source = "BK live";
+                                next.source = raw.source;
                                 next.timeshift = true;
                                 next.expiresAt = h.now() / 1000 + LIVE_TIMESHIFT_TTL;
                             }
@@ -772,6 +771,10 @@
         var TEA_KEY = fromHex("05037514a136fbb2a10b494499d549db");
         var KEY_XOR = [132, 46, 237, 8, 240, 102, 230, 234, 72, 180, 202, 169, 145, 237, 111, 243];
         var PLAYBACK_HEADERS = { "User-Agent": "qqlive", "Referer": "https://live.cctv.cn/" };
+        // 官方直播接口 liveinfo 与 BK 备用接口 bkliveinfo 是同一套 cKey 协议，只有主机名不同。
+        // JCE 直播通道已死（jacc 对所有频道返回空地址），卫视的直播主路改用 liveinfo。
+        var LIVEINFO_HOST = "https://liveinfo.ysp.cctv.cn/?";
+        var BK_HOST = "https://bkliveinfo.ysp.cctv.cn/?";
 
         // ---- 字节工具 ----
         function fromHex(hex) {
@@ -948,7 +951,7 @@
                 })
                 .join("&");
         }
-        function upstreamRequest(channel, playbacktime) {
+        function upstreamRequest(channel, playbacktime, hostBase) {
             var key = createCKey(channel.channelID, Math.floor(Date.now() / 1000), nativeRandomBytes);
             var values = {
                 atime: "120",
@@ -993,7 +996,7 @@
                 playbacktime: String(playbacktime || 0),
             };
             return {
-                url: "https://bkliveinfo.ysp.cctv.cn/?" + queryString(values),
+                url: hostBase + queryString(values),
                 method: "GET",
                 headers: { "User-Agent": "qqlive", "Accept": "application/json" },
                 timeoutSeconds: 15,
@@ -1121,11 +1124,11 @@
         }
 
         // ---- BK 解析主流程：----
-        function resolveChannel(channel, playbacktime) {
-            log("BK resolve start: " + channel.id + " (" + channel.definition + ")");
+        function resolveChannel(channel, playbacktime, hostBase, label) {
+            log(label + " resolve start: " + channel.id + " (" + channel.definition + ")");
             var result = Promise.resolve()
                 .then(function () {
-                    return http(upstreamRequest(channel, playbacktime));
+                    return http(upstreamRequest(channel, playbacktime, hostBase));
                 })
                 .then(function (response) {
                     if (response.status < 200 || response.status > 299) throw new Error("源站 HTTP " + response.status);
@@ -1151,7 +1154,7 @@
                     if (!candidates.length) throw new Error("源站没有返回可接受的 HTTP(S) 播放 URL");
                     const at = new Date().toISOString();
                     log(
-                        "BK resolve success: " +
+                        label + " resolve success: " +
                         channel.id +
                         "; candidates=" +
                         candidates.length +
@@ -1164,7 +1167,7 @@
                         url: candidates[0],
                         candidates: candidates,
                         headers: PLAYBACK_HEADERS,
-                        source: "BK live",
+                        source: label === "liveinfo" ? "liveinfo live" : "BK live",
                         quality: channel.quality,
                         resolvedAt: at,
                     };
@@ -1172,14 +1175,14 @@
                 .catch(function (error) {
                     const at = new Date().toISOString();
                     var diagnostic = sanitizedDiagnostic(error.message);
-                    log("BK resolve failed: " + channel.id + "; " + diagnostic);
+                    log(label + " resolve failed: " + channel.id + "; " + diagnostic);
                     return {
                         ok: false,
                         channel: publicChannel(channel),
                         url: null,
                         candidates: [],
                         headers: {},
-                        source: "BK live",
+                        source: label === "liveinfo" ? "liveinfo live" : "BK live",
                         quality: channel.quality,
                         resolvedAt: at,
                         error: diagnostic,
@@ -1190,7 +1193,12 @@
 
         // ---- 导出给服务入口 ----
         return {
-            resolve: resolveChannel,
+            resolve: function (channel, playbacktime) {
+                return resolveChannel(channel, playbacktime, BK_HOST, "BK");
+            },
+            resolveLiveinfo: function (channel, playbacktime) {
+                return resolveChannel(channel, playbacktime, LIVEINFO_HOST, "liveinfo");
+            },
             prewarm: prewarmPlayback,
             testing: {
                 teaBlockHex: function (block, key) {
@@ -1254,7 +1262,8 @@
         // 之后重启沿用同一台，避免所有实例共用一套固定设备信息。
         const DEVICE_TEMPLATES = [
             {
-                source: "sony_8k_pool.XR-85Z9K",
+                // 实测 live/01 对 7680-4320 的屏幕参数直接回 400（投屏只收 4K），故按 4K 上报。
+                source: "sony_pool.XR-85Z9K",
                 brand: "Sony",
                 manufacturer: "Sony",
                 model: "XR-85Z9K",
@@ -1262,7 +1271,7 @@
                 hardware: "mt5895",
                 board: "mt5895",
                 version_id: "SONYTV.2022.XR_85Z9K",
-                screen_param: "7680-4320-280",
+                screen_param: "3840-2160-320",
                 cast_model: "XR-85Z9K",
                 android: "12",
             },
@@ -1371,6 +1380,7 @@
             lastAccess = 0,
             blockedUntil = 0,
             lastFailure = null,
+            liveBad = 0,
             cloudWarning = null;
         const responses = new WeakMap();
         const links = new Map(),
@@ -1686,6 +1696,16 @@
         function guid(v) {
             return v && v.data && typeof v.data.guid === "string" ? v.data.guid : "";
         }
+        // 云注册被限流（result=2/695）时的本地兜底 guid。
+        // 实测（probe_no_guid.py）：live/v1/01、live/v1/02、VDN、heartbeat 对 guid 一律不校验，
+        // 随机 UUID 和空串都能拿到 result=0 与真实流；注册只是"拿一个服务端认可的 id"。
+        function localGuid(xUid) {
+            const hex = host.crypto.digest("sha256", "yspcast|local-guid|" + xUid).slice(0, 32).split("");
+            hex[12] = "4";
+            hex[16] = ((parseInt(hex[16], 16) & 3) | 8).toString(16);
+            const s = hex.join("").toUpperCase();
+            return [s.slice(0, 8), s.slice(8, 12), s.slice(12, 16), s.slice(16, 20), s.slice(20, 32)].join("-");
+        }
         async function heartbeatCurrent() {
             const s = session;
             if (!s) return;
@@ -1736,9 +1756,10 @@
             if (typeof encrypted !== "string") throw fail("app/start", "Missing encrypted session key", resultCode(app));
             const key = decrypt(encrypted, context.x_fingerprint.slice(0, 32));
             const savedGUID =
-                savedUID === context.x_uid && typeof context.cloud_guid === "string" && context.cloud_guid.trim()
-                    ? context.cloud_guid
-                    : "";
+                savedUID === context.x_uid &&
+                ((typeof context.cloud_guid === "string" && context.cloud_guid.trim()) ||
+                    (typeof context.local_guid === "string" && context.local_guid.trim()) ||
+                    "");
             cloudWarning = null;
             const body = {
                 device_name: "央视频电视投屏助手",
@@ -1824,15 +1845,21 @@
                 );
             }
             if (!cloud) {
-                const e = fail("cloud/register", "Device registration returned no guid", resultCode(value));
-                Object.assign(e, responses.get(value) || {}, { responseType: "json" });
-                throw e;
+                cloud = localGuid(context.x_uid);
+                guidSource = "local";
+                host.log("DEVICE cloud registration unavailable (business=" + code + ") recovery=local-guid " + cloud);
             }
             session = { key, guid: cloud, created: host.now(), identity: context, guidSource };
             // A cached guid is only a recovery candidate; heartbeat must still accept it.
             await heartbeatCurrent();
             identity.x_uid = context.x_uid;
-            identity.cloud_guid = cloud;
+            if (guidSource === "local") {
+                identity.local_guid = cloud;
+            } else {
+                identity.cloud_guid = cloud;
+                delete identity.local_guid;
+            }
+            identity.guid_origin = guidSource;
             identity.registered_at = identity.registered_at || Math.floor(host.now() / 1000);
             persist();
             blockedUntil = 0;
@@ -1968,10 +1995,11 @@
                     {
                         screenParam: s.identity.screen_param,
                         rate: "",
-                        systemType: "ios",
-                        model: s.identity.cast_model,
+                        // Android 版（CloudDlnaPlayManager.getClientInfo）与旧 iOS 版只差这三行。
+                        systemType: "android",
+                        model: s.identity.profile.brand + "-" + s.identity.profile.model,
                         id: liveId,
-                        userId: "BAEBFF2B-C516-4F34-ABC0-A824A6461CBD",
+                        userId: "",
                         clientSign: "cctvVideo",
                         deviceId: { serial: "", imei: "", android_id: "" },
                     },
@@ -1981,6 +2009,7 @@
                     false,
                     s.identity,
                 );
+                liveBad = 0;
                 const videos = one.data && (one.data.videoList || one.data.videos);
                 if (!Array.isArray(videos)) throw fail("live/01", "Missing videos", resultCode(one));
                 const candidates = videos.filter((v) => v && typeof v.url === "string" && v.url);
@@ -2030,6 +2059,16 @@
                 if (e.stage === "decrypt" || [400, 401, 403].includes(e.code)) {
                     session = null;
                     blockedUntil = host.now() + 5000;
+                }
+                // 同一身份连续两次 live/01 400：设备指纹被闸，换一套身份让下一轮重新注册。
+                if (e.stage === "live/01" && e.httpStatus === 400) {
+                    liveBad += 1;
+                    if (liveBad >= 2) {
+                        liveBad = 0;
+                        identity = createIdentity(host);
+                        persist();
+                        host.log("DEVICE rotate identity after live/01 400");
+                    }
                 }
                 rememberFailure(e);
                 throw e;
@@ -2994,42 +3033,6 @@
                     "note": "",
                 },
                 {
-                    "id": "cctvfyjc",
-                    "name": "CCTV 风云剧场",
-                    "group": "央视",
-                    "channelID": "2025637102",
-                    "livePID": "600099658",
-                    "definition": "shd",
-                    "tvgID": "CCTV风云剧场",
-                    "logo": "https://raw.giteeusercontent.com/mytv-android/myTVlogo/raw/main/img/cctvfyjc.png",
-                    "quality": "720p候选",
-                    "note": "",
-                },
-                {
-                    "id": "cctvdyjc",
-                    "name": "CCTV 第一剧场",
-                    "group": "央视",
-                    "channelID": "2026874202",
-                    "livePID": "600099655",
-                    "definition": "shd",
-                    "tvgID": "CCTV第一剧场",
-                    "logo": "https://raw.giteeusercontent.com/mytv-android/myTVlogo/raw/main/img/cctvdyjc.png",
-                    "quality": "720p候选",
-                    "note": "",
-                },
-                {
-                    "id": "cctvhjjc",
-                    "name": "CCTV 怀旧剧场",
-                    "group": "央视",
-                    "channelID": "2026874302",
-                    "livePID": "600099620",
-                    "definition": "shd",
-                    "tvgID": "CCTV怀旧剧场",
-                    "logo": "https://raw.giteeusercontent.com/mytv-android/myTVlogo/raw/main/img/cctvhjjc.png",
-                    "quality": "720p候选",
-                    "note": "",
-                },
-                {
                     "id": "bjws",
                     "name": "北京卫视",
                     "group": "卫视",
@@ -3443,9 +3446,6 @@
                 "beijingws": "bjws",
                 "cctv16hd": "cctv16",
                 "cctv5plus": "cctv5p",
-                "cctvdiyijuchang": "cctvdyjc",
-                "cctvfengyunjuchang": "cctvfyjc",
-                "cctvhuaijiujuchang": "cctvhjjc",
                 "cgtnalaboyu": "cgtnar",
                 "cgtneyu": "cgtnru",
                 "cgtnfayu": "cgtnfr",
@@ -3486,10 +3486,6 @@
             "henanws", "hljws", "hnws", "jlws", "jsws", "jxws", "lnws", "nmgws", "nxws", "qhws", "saxws", "scws",
             "sdws", "shanxiws", "szws", "tjws", "xizangws", "xjws", "ynws", "zjws",
         ]);
-        // 有 Device ID 但 auto 模式下仍固定走 BK 的频道（付费剧场频道 device 接口返回 2032）。
-        // prettier-ignore
-        const FORCE_BK_IDS = new Set(["cctvfyjc", "cctvdyjc", "cctvhjjc"]);
-
         const byID = Object.create(null);
         METADATA.channels.forEach(function (channel) {
             byID[channel.id] = channel;
@@ -3504,7 +3500,6 @@
                 return byID[key] || null;
             },
             catchup: CATCHUP_IDS,
-            forceBK: FORCE_BK_IDS,
         };
     }
 
