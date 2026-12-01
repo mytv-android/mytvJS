@@ -238,9 +238,9 @@
             // 须与文件开头的声明块一致，宿主会校验。
             manifest: {
                 id: "ysp-live",
-                name: "YSP Live v20261124",
-                version: "v20261124",
-                apiVersion: 2,
+                name: "YSP Live v20261201",
+                version: "v20261201",
+                apiVersion: 3,
                 externalXMLTV: ["https://epg.zsdc.eu.org/t.xml.gz", "https://epg.pw/xmltv/epg_CN.xml.gz"],
                 networkHosts: HOSTS,
                 capabilities: ["http", "crypto", "storage", "scheduler", "media.hls"],
@@ -2051,7 +2051,9 @@
                     source: "device",
                     rate: video.rate || "",
                     quality: video.rateName || video.rate || "未验证",
-                    expiresAt: host.now() / 1000 + 60,
+                    // 实测同一张投屏清单地址能连用 12 分钟以上（分片票据随清单每次重取刷新），
+                    // 没必要每 60 秒就全链路重解析一次；拉长到 10 分钟，失败交给 401/403 触发 refresh。
+                    expiresAt: host.now() / 1000 + 600,
                     candidates: [vdn.url],
                     resolutionVerified: false,
                 };
