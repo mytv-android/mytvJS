@@ -3,8 +3,8 @@
   "declarationVersion": 1,
   "manifest": {
     "id": "ysp-live",
-    "name": "YSP Live v20261201",
-    "version": "v20261201",
+    "name": "YSP Live v20261226",
+    "version": "v20261226",
     "apiVersion": 3,
     "externalXMLTV": [
       "https://epg.zsdc.eu.org/t.xml.gz",
@@ -216,20 +216,46 @@
         //   mediaCache   已开的媒体会话，键 = 频道|原始查询参数
         //   mediaSources 会话 ID → 来源，用于分发 mediaActivity
         //   jceCooldown  频道 → JCE 冷却截止时间（毫秒）
+        //   deviceHealth 频道 → 设备线路冷却截止时间（epoch 秒）与原因，跨启动持久化
         const cache = new Map(),
             pending = new Map(),
             mediaCache = new Map(),
             mediaSources = new Map(),
             jceCooldown = new Map(),
+            deviceHealth = new Map(),
             deviceIDs = Object.assign({}, device.liveIDs),
             mediaTokens = new Map(),
             MEDIA_TOKEN_TTL = 90000,
             LIVE_TIMESHIFT_HOLDBACK = 35,
             LIVE_TIMESHIFT_SPAN = 45,
-            LIVE_TIMESHIFT_TTL = 12;
+            LIVE_TIMESHIFT_TTL = 12,
+            // 设备线路（投屏协议）解析成功不等于流可用：CDN 上的清单可能整体打不开，而协议层
+            // 每一步都成功（2026-12 的 CCTV6：VDN 签出的地址一律拖 17 秒才回 504）。所以解析后
+            // 先探一次清单，不通就按频道停走设备线路一段时间，改走 liveinfo → BK。
+            DEVICE_PROBE_TIMEOUT = 2, // 秒；探清单，正常 0.1～0.4 秒就回（实测 99% 在 0.8 秒内）
+            DEVICE_DEAD_COOLDOWN = 300, // 秒；清单探活失败的冷却
+            DEVICE_SOFT_COOLDOWN = 60, // 秒；探活超时类失败的首次冷却（4xx / 5xx 首次就是上一档）
+            DEVICE_MEMORY = 1800, // 秒；上次冷却结束后这么久之内又失败才算“连续”，中途成功一次就从头数
+            DEVICE_TWICE_COOLDOWN = 600, // 秒；接连第二次失败的冷却
+            DEVICE_REPEAT_COOLDOWN = 1800, // 秒；接连三次以上，或两家 CDN 都打不开过这条流的冷却
+            DEVICE_START_DEADLINE = 5, // 秒；解析时等设备线路结果最多这么久，超时先走兜底把画面出来
+            DEVICE_RECHECK_GAP = 60, // 秒；后台复核设备线路的最小间隔
+            DEVICE_ERROR_COOLDOWN = 90, // 秒；协议层按频道失败的冷却
+            DEVICE_VERIFY_TTL = 30, // 秒；刚探活过的地址在此期间内复用不再探
+            DEVICE_RECHECK_DELAY = 10, // 秒；播放中探活超时后，隔这么久再确认一次
+            DEVICE_RENEW_GAP = 15, // 秒；刚解析过（不论成败）的频道，这段时间内不重复解析
+            DEVICE_RENEW_AHEAD = 60, // 秒；播放中的地址还剩这么多时间到期时，后台先换新地址
+            DEVICE_RENEW_FRESH = 45, // 秒；地址是这么久内刚换的，续期时就不再换
+            DEVICE_GRACE = 20, // 秒；拿不到新地址时旧地址的宽限期，过后再试
+            PLAYING_WINDOW_MS = 45000, // 毫秒；清单重载间隔小于它就算“正在播放”
+            WINDOW_RETRY_MS = 1500, // 毫秒；窗口来源失败用时不超过它才原地重试
+            RELOAD_HURRY_MS = 1500, // 毫秒；两次 /live 重载间隔小于它，说明上一次没取成
+            CONTROL_TIMEOUT = 6, // 秒；BK / liveinfo 在起播与续期关键路径上的单次超时
+            deviceTriedAt = new Map(); // 频道 → 最近一次设备线路解析的起点（epoch 秒）
         let host,
             directoryTask = null,
-            directoryRetryAt = 0;
+            directoryRetryAt = 0,
+            directoryLoggedAt = null;
 
         // =================================================================
         //  宿主调用的接口：方法名由契约规定，右边是本脚本里的实现函数
@@ -238,8 +264,8 @@
             // 须与文件开头的声明块一致，宿主会校验。
             manifest: {
                 id: "ysp-live",
-                name: "YSP Live v20261201",
-                version: "v20261201",
+                name: "YSP Live v20261226",
+                version: "v20261226",
                 apiVersion: 3,
                 externalXMLTV: ["https://epg.zsdc.eu.org/t.xml.gz", "https://epg.pw/xmltv/epg_CN.xml.gz"],
                 networkHosts: HOSTS,
@@ -275,12 +301,17 @@
         // ---- 生命周期 ----
         function startService(h) {
             host = h;
+            loadDeviceHealth();
             device.start(h);
             jce.start(h);
-            ensureDirectory();
+            // 预热不等结果：设备会话（app/start → cloud/get → heartbeat → live/02）与频道目录
+            // 并行准备。以前首个频道要串行走完这些，冷启动 7～9 秒；预热后只剩 live/01 → VDN。
+            prewarmWithRetry();
         }
         // 保存设备身份并清空所有缓存。
         function stopService(h) {
+            if (host && host.scheduler && host.scheduler.cancel) host.scheduler.cancel("ysp-prewarm");
+            persistDeviceHealth();
             device.stop();
             jce.stop();
             cache.clear();
@@ -288,12 +319,31 @@
             mediaCache.clear();
             mediaSources.clear();
             jceCooldown.clear();
+            deviceTriedAt.clear();
         }
         function prewarmService() {
             return Promise.all([device.prewarm(), ensureDirectory()]);
         }
+        // 预热失败（开机自启时网络常常还没就绪）每分钟补一次，最多 5 次。被网关限流
+        // （HTTP 400）的不再自动重试：那要换设备身份，留给用户换台时按需重建。
+        function prewarmWithRetry() {
+            let attempts = 0;
+            const run = () =>
+                prewarmService().catch(() => {
+                    const failure = device.status();
+                    if (++attempts >= 5 || (failure.lastFailure && failure.lastFailure.gated)) return;
+                    host.scheduler.every("ysp-prewarm", 60000, () => {
+                        host.scheduler.cancel("ysp-prewarm");
+                        if (!device.status().sessionActive) run();
+                    });
+                });
+            run();
+        }
         function serviceStatus() {
-            return device.status();
+            const cooling = [];
+            for (const [id, item] of deviceHealth)
+                if (item.until > host.now() / 1000) cooling.push({ channel: id, until: item.until, reason: item.reason });
+            return Object.assign(device.status(), { deviceCooling: cooling });
         }
 
         function listChannels() {
@@ -431,10 +481,16 @@
                         }
                         if (hit && hit.liveId && hit.cast !== false && deviceIDs[channel.id] !== hit.liveId) {
                             deviceIDs[channel.id] = hit.liveId;
+                            // 直播 ID 变了，之前按旧 ID 记下的设备线路冷却不再成立。
+                            deviceHealth.delete(channel.id);
                             added++;
                         }
                     }
-                    host.log("JCE directory channels=" + dir.list.length + " deviceIDs=" + added);
+                    // 目录 6 小时才取一次；命中缓存时不重复记（否则每次解析一行，把有用的日志挤掉）。
+                    if (dir.at !== directoryLoggedAt) {
+                        directoryLoggedAt = dir.at;
+                        host.log("JCE directory channels=" + dir.list.length + " deviceIDs=" + added);
+                    }
                 })
                 .catch((e) => {
                     directoryRetryAt = host.now() + 60000;
@@ -482,7 +538,7 @@
         }
         // 回看走 bkliveinfo 的 playbacktime（绝对 Unix 秒），实测分片可取。
         async function resolveBKCatchup(channel, start) {
-            const r = await bk.resolve(channel, start);
+            const r = await bk.resolve(channel, start, CONTROL_TIMEOUT);
             if (!r.ok) throw error(r.error, 502);
             // 回看主路是 tlivecloud-playback-cdn；bktlivecloud 备路在当前链路上会截断。
             const candidates = (r.candidates || [])
@@ -512,7 +568,7 @@
         }
         // 官方 liveinfo 直播：与 BK 同一套 TVK 协议、同一时移窗口，只是主机不同。
         async function resolveLiveinfoCatchup(channel, start) {
-            const r = await bk.resolveLiveinfo(channel, start);
+            const r = await bk.resolveLiveinfo(channel, start, CONTROL_TIMEOUT);
             if (!r.ok) throw error(r.error, 502);
             const candidates = (r.candidates || [])
                 .slice()
@@ -555,29 +611,463 @@
                 throw e;
             }
         }
-        // ---- 来源选择 + 结果缓存 ----
-        async function resolveSource(channel, q, force = false) {
-            const source = q.source || "auto";
-            if (!["auto", "device", "bk", "jce"].includes(source)) throw error("Unknown source");
-            await ensureDirectory();
-            const window = windowQuery(q, Math.floor(host.now() / 1000));
-            if (window && !channels.catchup.has(channel.id)) throw error("Catchup is unavailable for this channel", 422);
-            if (window && source === "device") throw error("Catchup requires the BK source", 422);
-            const key =
+        // ---- 设备线路：健康度、探活与续用 ----
+        // storage 一律回传 JSON 文本，对象也可能被再包一层字符串，两种形态都认。
+        function storedJSON(key) {
+            let value = host.storage.get(key);
+            for (let i = 0; i < 2 && typeof value === "string"; i++) {
+                try {
+                    value = JSON.parse(value);
+                } catch (_) {
+                    break;
+                }
+            }
+            return value && typeof value === "object" ? value : null;
+        }
+        function loadDeviceHealth() {
+            deviceHealth.clear();
+            const saved = storedJSON("device-health-v1") || {},
+                now = host.now() / 1000;
+            for (const id of Object.keys(saved)) {
+                const item = saved[id];
+                if (!item || !(Number(item.until) > now)) continue;
+                deviceHealth.set(id, {
+                    until: Number(item.until),
+                    reason: String(item.reason || "").slice(0, 80),
+                    kind: item.kind === "error" ? "error" : "stream",
+                    count: Number(item.count) || 1,
+                    hosts: Array.isArray(item.hosts) ? item.hosts.filter((v) => typeof v === "string").slice(0, 4) : [],
+                });
+            }
+        }
+        function persistDeviceHealth() {
+            const value = {},
+                now = host.now() / 1000;
+            for (const [id, item] of deviceHealth) if (item.until > now) value[id] = item;
+            try {
+                host.storage.set("device-health-v1", value);
+            } catch (_) {
+                // 冷却只是优化，存不下不影响播放。
+            }
+        }
+        function deviceCooling(channel) {
+            const health = deviceHealth.get(channel.id);
+            return health && health.until > host.now() / 1000 ? health : null;
+        }
+        // kind："stream" = 清单在 CDN 上打不开（按频道长期停用）；"error" = 协议层失败（多半是
+        // 一时的，任何一个台后来解析成功就一并清除）。
+        // 冷却时长：第一次超时类（soft）失败只冷却一小段——偶发慢响应也会这样；接连失败才拉长
+        // （中途成功一次就从头数），两家 CDN 都打不开过同样按长期算。冷却管的是“什么时候再试”，
+        // 起播走不走设备线路另由 deviceRemembered 决定。
+        function markDeviceBad(channel, seconds, reason, kind = "stream", soft = false, cdn = "") {
+            const now = host.now() / 1000,
+                previous = deviceHealth.get(channel.id),
+                recent = previous && previous.until > now - DEVICE_MEMORY,
+                // count：这段时间内设备线路连续失败的次数；协议层失败不计，也不清零。
+                count =
+                    kind === "stream"
+                        ? recent && previous.count
+                            ? previous.count + 1
+                            : 1
+                        : recent && previous.count
+                          ? previous.count
+                          : 0,
+                hosts = recent && previous.hosts ? previous.hosts.slice() : [];
+            if (kind === "stream" && cdn && !hosts.includes(cdn)) hosts.push(cdn);
+            if (kind === "stream" && (count >= 3 || hosts.length >= 2)) seconds = DEVICE_REPEAT_COOLDOWN;
+            else if (kind === "stream" && count === 2) seconds = Math.max(seconds, DEVICE_TWICE_COOLDOWN);
+            else if (soft) seconds = Math.min(seconds, DEVICE_SOFT_COOLDOWN);
+            deviceHealth.set(channel.id, {
+                until: Math.max(now + seconds, previous ? previous.until : 0),
+                reason: String(reason).slice(0, 80),
+                kind,
+                count,
+                hosts,
+            });
+            for (const [id, item] of deviceHealth) if (item.until <= now) deviceHealth.delete(id);
+            persistDeviceHealth();
+            host.log("DEVICE cooldown channel=" + channel.id + " " + Math.round(seconds) + "s reason=" + reason);
+        }
+        function hostOf(url) {
+            const match = /^https?:\/\/([^/?#]+)/i.exec(String(url || ""));
+            return match ? match[1].toLowerCase() : "";
+        }
+        // 近期在 CDN 上失败过、之后没有成功过（冷却中，或冷却结束不到 DEVICE_MEMORY）。
+        function deviceRemembered(channel) {
+            const health = deviceHealth.get(channel.id);
+            return health && health.kind === "stream" && health.until > host.now() / 1000 - DEVICE_MEMORY ? health : null;
+        }
+        // 后台复核设备线路（限频，冷却期内不试）：成功会清掉记性，下一次起播就回到设备线路；
+        // 失败照常记冷却。不占播放器的清单请求。
+        function recheckDevice(channel, q) {
+            const health = deviceHealth.get(channel.id),
+                now = host.now() / 1000;
+            if (!health || health.until > now || now - (deviceTriedAt.get(channel.id) || 0) < DEVICE_RECHECK_GAP) return;
+            resolveDevice(channel, q.rate || "36p", deviceLiveId(channel))
+                .then(() => host.log("DEVICE recovered channel=" + channel.id))
+                .catch(() => {});
+        }
+        function clearDeviceBad(channel) {
+            let changed = deviceHealth.delete(channel.id);
+            for (const [id, item] of deviceHealth)
+                if (item.kind === "error") {
+                    deviceHealth.delete(id);
+                    changed = true;
+                }
+            if (changed) persistDeviceHealth();
+        }
+        function describe(e) {
+            return String((e && (e.message || e.reason)) || e || "")
+                .replace(/https?:\/\/[^\s]+/g, "[URL]")
+                .slice(0, 200);
+        }
+        // 探一次设备线路的清单：返回 null 表示可用，否则是失败原因。
+        // “清单 HTTP 4xx”是地址已被 CDN 拒绝，“清单 HTTP 5xx”是源站报错——两者都秒回，算明确失败。
+        // 超时（“清单请求…”）说不清：可能是坏线路，也可能只是 CDN 偶发慢响应（实测 3～17 秒）。
+        async function probeDevice(result) {
+            let response = null;
+            try {
+                response = await host.http.request({
+                    url: result.url,
+                    method: "GET",
+                    headers: result.headers,
+                    timeoutSeconds: DEVICE_PROBE_TIMEOUT,
+                });
+            } catch (_) {
+                return "清单请求异常";
+            }
+            const status = Number(response && response.status);
+            if (!response || response.ok === false || !(status >= 200 && status < 300))
+                return status ? "清单 HTTP " + status : "清单请求失败(" + String((response && response.error) || "").slice(0, 24) + ")";
+            return /#EXTM3U/.test(String(response.body)) ? null : "清单内容异常";
+        }
+        // “清单 HTTP 4xx”：地址被 CDN 拒；“清单 HTTP 5xx”：源站报错。两者都秒回，算明确失败。
+        function rejected(reason) {
+            return /^清单 HTTP 4\d\d/.test(String(reason || ""));
+        }
+        function definite(reason) {
+            return /^清单 HTTP [45]\d\d/.test(String(reason || ""));
+        }
+        // 设备线路解析 + 清单探活；失败记入频道级冷却并抛错。
+        async function resolveDevice(channel, rate, liveId) {
+            deviceTriedAt.set(channel.id, host.now() / 1000);
+            let result;
+            try {
+                result = await device.resolve(channel, rate, liveId);
+            } catch (e) {
+                // 设备会话整体的冷却由设备模块自己管，这里只记频道级：同一个台连着重试时，
+                // 别每次都先赔上 1～3 个控制请求再去兜底。
+                if (e.stage !== "device/cooldown") markDeviceBad(channel, DEVICE_ERROR_COOLDOWN, describe(e), "error");
+                throw e;
+            }
+            const reason = await probeDevice(result);
+            if (reason) {
+                markDeviceBad(channel, DEVICE_DEAD_COOLDOWN, reason, "stream", !rejected(reason), hostOf(result.url));
+                throw Object.assign(error("Device stream unavailable: " + reason, 502), { streamDead: true });
+            }
+            result.verifiedAt = host.now() / 1000;
+            clearDeviceBad(channel);
+            return result;
+        }
+        // 新地址（同一条流）落进缓存：补齐宿主要用的字段，顶掉旧地址的缓存项。
+        function adoptDeviceResult(channel, key, next, previous) {
+            next.channel = { id: channel.id, name: channel.name };
+            next.allowedHosts = HOSTS;
+            next.credentialHosts = HOSTS;
+            if (previous) for (const [k, entry] of cache) if (entry.result === previous) cache.delete(k);
+            cache.set(key, { result: next, until: next.expiresAt + DEVICE_GRACE });
+            if (cache.size > 128) cache.delete(cache.keys().next().value);
+        }
+        // 缓存里的设备线路地址过期、又拿不到新地址时：旧地址还通就续用一小段。控制面
+        // （live/01、VDN）偶发失败不该把正在正常播放的流切到别的来源。
+        async function keepDeviceAlive(channel, previous) {
+            if (!previous || previous.source !== "device") return null;
+            if (await probeDevice(previous)) return null;
+            previous.expiresAt = host.now() / 1000 + DEVICE_GRACE;
+            previous.verifiedAt = host.now() / 1000;
+            return previous;
+        }
+        // 兜底来源：官方 liveinfo（卫视直播主路，1080p 约 3～4 Mbps）→ BK。
+        // failure 是被替换掉的那一路的失败（或冷却说明），只进日志与诊断字段。
+        async function resolveFallbackLive(channel, failure, from) {
+            const info = {
+                from,
+                stage: (failure && failure.stage) || from,
+                code: failure && failure.code != null ? failure.code : null,
+                httpStatus: failure && failure.httpStatus != null ? failure.httpStatus : null,
+                businessCode: failure && failure.businessCode != null ? failure.businessCode : null,
+                reason: describe(failure),
+            };
+            if (from !== "liveinfo") {
+                try {
+                    const result = await withQuickRetry("LIVEINFO", channel, () => resolveLiveinfoLive(channel));
+                    result.fallback = info;
+                    return result;
+                } catch (e) {
+                    host.log("LIVEINFO fallback channel=" + channel.id + " " + describe(e));
+                    info.liveinfo = describe(e);
+                }
+            }
+            const result = await withQuickRetry("BK", channel, () => resolveBKLive(channel));
+            result.fallback = info;
+            return result;
+        }
+        // 时移窗口来源（liveinfo / BK）原地重试一次：失败得快（源站报错、连接被拒）才重试。
+        // 换来源播放器要跳一下，能不换就不换；超时类失败已经拖了几秒，不再重试。
+        async function withQuickRetry(label, channel, attempt) {
+            for (let n = 0; ; n++) {
+                const started = host.now();
+                try {
+                    return await attempt();
+                } catch (e) {
+                    if (n || host.now() - started > WINDOW_RETRY_MS) throw e;
+                    host.log(label + " retry channel=" + channel.id + " " + describe(e));
+                }
+            }
+        }
+        // 这个频道正通过兜底来源播放：清单重载要接着来，且会话还开着。
+        function playingFallback(channel, q) {
+            const media = mediaCache.get(channel.id + "|" + JSON.stringify(q));
+            return (
+                !!media &&
+                media.source !== "device" &&
+                media.servedAt > host.now() - PLAYING_WINDOW_MS &&
+                host.media.isOpen(media.sessionID)
+            );
+        }
+        // auto 来源、走设备线路的频道：设备线路 → liveinfo → BK。
+        async function resolveDeviceChannel(channel, q, saved) {
+            // 已经在兜底来源上播着：这一轮播放不再回设备线路。中途换来源，分片序号和时间戳
+            // 都对不上，播放器要跳一下；换台重开（重载间隔超过 PLAYING_WINDOW_MS）时再试。
+            if (playingFallback(channel, q)) {
+                recheckDevice(channel, q);
+                return resolveFallbackLive(channel, { stage: "sticky", reason: "staying on fallback while playing" }, "device");
+            }
+            const rate = q.rate || "36p",
+                liveId = deviceLiveId(channel),
+                previous = saved && saved.result.source === "device" ? saved.result : null,
+                cooling = deviceCooling(channel),
+                remembered = deviceRemembered(channel);
+            if (!cooling && !remembered) {
+                // 最多等 DEVICE_START_DEADLINE 秒：坏线路要等到探活超时，控制面偶发也要好几秒，
+                // 而起播等不起。超时先走兜底，设备线路的结果出来后自己记进健康度。
+                const attempt = resolveDevice(channel, rate, liveId).then(
+                    (result) => ({ result }),
+                    (e) => ({ error: e }),
+                );
+                const outcome = await Promise.race([attempt, host.scheduler.sleep(DEVICE_START_DEADLINE * 1000).then(() => null)]);
+                if (outcome && outcome.result) return outcome.result;
+                // 新地址的清单都打不开时，旧地址是同一条流，不必再探；其它情况旧地址还通就续用一小段。
+                if (!(outcome && outcome.error && outcome.error.streamDead)) {
+                    const kept = await keepDeviceAlive(channel, previous);
+                    if (kept) return kept;
+                }
+                host.log(
+                    "DEVICE fallback channel=" + channel.id + " " + (outcome && outcome.error ? describe(outcome.error) : "start deadline"),
+                );
+                return await resolveFallbackLive(channel, (outcome && outcome.error) || { stage: "deadline" }, "device");
+            }
+            // 冷却中，或最近失败过：这里不等设备线路（坏线路一等就是几秒）。旧地址还通就续用一小段，
+            // 保持播放连续；冷却结束后在后台复核，恢复了下次起播就用回去。
+            const kept = await keepDeviceAlive(channel, previous);
+            if (kept) return kept;
+            recheckDevice(channel, q);
+            host.log(
+                "DEVICE fallback channel=" +
+                    channel.id +
+                    " " +
+                    (cooling ? "cooling " + cooling.reason : "recent " + remembered.reason),
+            );
+            return await resolveFallbackLive(channel, cooling || remembered, "device");
+        }
+        // 设备线路地址在使用中复核（节流）。播放中途线路在 CDN 上失效时代理不会通知脚本，
+        // 播放器只会带着同一个地址回到这里重试，所以每次 /live 重载顺带探一次。
+        //   4xx / 5xx：秒回的明确失败，紧接着再探一次确认即可。
+        //   超时：说不清（CDN 清单偶发慢响应，实测 3～17 秒）。起播时当场再探一次确认（起播要快，等不得）；
+        //         播放中直接换地址（见下），换不到才隔 DEVICE_RECHECK_DELAY 再确认。
+        // 不通就先换一张新地址（同一条流，换了不断流），换不到才改走兜底来源。
+        // 同一地址的复核只跑一个：播放器中途放弃上一个请求再来时，两个请求共用同一次结果。
+        async function revalidateDevice(channel, q, raw, inPlayback, hurried) {
+            if (raw.checking) return raw.checking;
+            const task = revalidateDeviceNow(channel, q, raw, inPlayback, hurried);
+            raw.checking = task.finally(() => {
+                raw.checking = null;
+            });
+            return raw.checking;
+        }
+        async function revalidateDeviceNow(channel, q, raw, inPlayback, hurried) {
+            const now = host.now() / 1000;
+            // hurried：播放器紧接着又来取清单，远不到正常的轮询间隔——上一次多半没取成，不等复核周期。
+            const due = raw.recheckAt ? now >= raw.recheckAt : hurried || !(Number(raw.verifiedAt) > now - DEVICE_VERIFY_TTL);
+            if (!due) return raw;
+            const ok = () => {
+                raw.verifiedAt = host.now() / 1000;
+                raw.recheckAt = 0;
+                raw.rechecks = 0;
+                return raw;
+            };
+            let reason = await probeDevice(raw);
+            // 明确失败（4xx / 5xx）紧接着再确认一次，排除单次抖动。
+            if (definite(reason)) reason = (await probeDevice(raw)) || null;
+            if (!reason) return ok();
+            // soft：不是被拒，冷却先按短的记；slow：超时类，说不清线路坏还是偶发慢响应。
+            const soft = !rejected(reason),
+                slow = !definite(reason);
+            raw.rechecks = (raw.rechecks || 0) + 1;
+            host.log("DEVICE recheck failed channel=" + channel.id + " " + reason + " (" + raw.rechecks + ")");
+            if (!inPlayback && slow) {
+                // 起播时一次超时多半是 CDN 偶发慢响应，再探一次确认，不急着放弃高码率线路。
+                const again = await probeDevice(raw);
+                if (!again) return ok();
+                reason = again;
+            }
+            // 先换一张新地址：还是同一条流，换了不断流——CDN 不应答时换地址往往就好了，而播放器的
+            // 清单请求正卡在这里，等它超时再由代理续期要多等 30 秒。换地址不换流，偶尔白换一次也无妨。
+            // 刚解析过（不论成败）的频道不重复解析；起播时的超时类失败不换（换不到还得等，起播等不起）。
+            if ((!soft || inPlayback) && host.now() / 1000 - (deviceTriedAt.get(channel.id) || 0) >= DEVICE_RENEW_GAP) {
+                try {
+                    const next = await resolveDevice(channel, q.rate || "36p", deviceLiveId(channel));
+                    adoptDeviceResult(channel, cacheKey(channel, q.source || "auto", q, null), next, raw);
+                    host.log("DEVICE address renewed channel=" + channel.id + " after " + reason);
+                    return next;
+                } catch (e) {
+                    host.log("DEVICE renew failed channel=" + channel.id + " " + describe(e));
+                }
+            }
+            if (inPlayback && slow && raw.rechecks < 2) {
+                // 播放中、超时类、又没换成地址：说不清线路坏还是偶发慢响应，先不动来源，隔一会儿再确认。
+                raw.recheckAt = host.now() / 1000 + DEVICE_RECHECK_DELAY;
+                return raw;
+            }
+            const demote = () => {
+                markDeviceBad(channel, DEVICE_DEAD_COOLDOWN, reason, "stream", soft, hostOf(raw.url));
+                for (const [key, entry] of cache) if (entry.result === raw) cache.delete(key);
+            };
+            // 兜底来源也拿不到：多半是本机断网而不是线路坏了。此时不动设备线路，稍后再复核。
+            let next;
+            try {
+                next = await resolveSource(channel, Object.assign({}, q, { source: "fallback" }));
+            } catch (e) {
+                if (!soft) throw e;
+                raw.verifiedAt = host.now() / 1000;
+                raw.recheckAt = 0;
+                raw.rechecks = 0;
+                return raw;
+            }
+            demote();
+            return next;
+        }
+        // 设备线路会话的续期（current 是会话正在用的那份解析结果）。拿到新地址就同步进缓存，
+        // 之后 /live 重载直接复用本会话；拿不到也不打断还在正常播放的流：旧地址通常仍可用，
+        // 给一小段宽限期让代理稍后再试。旧地址若也已被 CDN 拒绝，代理会在同一个请求里再调一次
+        // refresh，仍不行才报错，播放器重试回到 resolve 时由 revalidateDevice 换地址或换来源。
+        async function refreshDevice(channel, q, current) {
+            const key = cacheKey(channel, q.source || "auto", q, null),
+                ready = cache.get(key),
+                now = host.now() / 1000;
+            // 后台（renewEarly）已经换好新地址：直接用，不用再解析。
+            if (ready && ready.result !== current && ready.result.source === "device" && ready.until > now && ready.result.expiresAt > now + 30)
+                return ready.result;
+            // 地址是刚换的、CDN 也还接受：这次失败的是播放器先前放弃的那个请求里的旧地址，不必再换。
+            // （CDN 一时不应答时，播放器的几次重试会在代理里排着队，先后各自超时、各自来续期。）
+            if (Number(current.verifiedAt) > now - DEVICE_RENEW_FRESH && !(await probeDevice(current))) {
+                current.expiresAt = Math.max(current.expiresAt, host.now() / 1000 + DEVICE_GRACE);
+                return current;
+            }
+            try {
+                // 频道还在冷却，或刚刚才解析过（多半也是排队的请求触发的）：不再试，直接宽限。
+                const cooling = deviceCooling(channel);
+                if (cooling) throw error("cooling: " + cooling.reason, 503);
+                if (host.now() / 1000 - (deviceTriedAt.get(channel.id) || 0) < DEVICE_RENEW_GAP) throw error("just tried", 503);
+                const next = await resolveDevice(channel, q.rate || "36p", deviceLiveId(channel));
+                adoptDeviceResult(channel, key, next, current);
+                return next;
+            } catch (e) {
+                // 地址不变，缓存与代理两边的有效期一起宽限一小段。这里不探旧地址（坏线路要等
+                // 探活超时，会拖住正在等清单的播放器）：代理接着取一次清单，通不通当场就知道。
+                current.expiresAt = host.now() / 1000 + DEVICE_GRACE;
+                const entry = cache.get(key);
+                if (entry && entry.result === current) entry.until = current.expiresAt + DEVICE_GRACE;
+                // 下一次 /live 重载立刻复核旧地址：它若也已被拒，要尽快换来源，而不是等满 30 秒。
+                current.verifiedAt = 0;
+                current.recheckAt = 0;
+                host.log("DEVICE refresh deferred channel=" + channel.id + " " + describe(e));
+                return current;
+            }
+        }
+        // 播放中的设备线路地址还剩不到 DEVICE_RENEW_AHEAD 就在后台换新地址，不占这次重载。
+        // 换好后的下一次 /live 重载直接用新地址开新会话——同一条流，不断流。失败就留给到期时
+        // 的常规路径（renewEarly 之后的重载会再试，间隔不少于 DEVICE_RENEW_GAP）。
+        function renewEarly(channel, media, q) {
+            const raw = media.current,
+                now = host.now() / 1000,
+                left = raw.expiresAt - now;
+            if (
+                media.renewing ||
+                left > DEVICE_RENEW_AHEAD ||
+                left <= 5 ||
+                now - (deviceTriedAt.get(channel.id) || 0) < DEVICE_RENEW_GAP ||
+                deviceCooling(channel) ||
+                deviceRemembered(channel)
+            )
+                return;
+            media.renewing = true;
+            resolveDevice(channel, q.rate || "36p", deviceLiveId(channel))
+                .then((next) => {
+                    if (media.current !== raw) return;
+                    adoptDeviceResult(channel, cacheKey(channel, q.source || "auto", q, null), next, raw);
+                    media.current = next;
+                    host.log("DEVICE address renewed in background channel=" + channel.id);
+                })
+                .catch((e) => host.log("DEVICE background renew deferred channel=" + channel.id + " " + describe(e)))
+                .finally(() => {
+                    media.renewing = false;
+                });
+        }
+        // 时移 / 回看窗口的续期：同一个接口再试一次（见 withQuickRetry）。还不行就报错，由播放器
+        // 重试回到 resolve 去换来源——换来源要换整套票据（BK 还要换分片票据），只有那条路径齐全。
+        // 续期在清单刷新的关键路径上，窗口只剩几秒余量，不能等到默认的 15 秒超时。
+        async function refreshWindow(channel, raw, elapsed) {
+            const next = await withQuickRetry("WINDOW", channel, () =>
+                raw.source === "liveinfo live"
+                    ? resolveLiveinfoCatchup(channel, raw.window.start + elapsed())
+                    : resolveBKCatchup(channel, raw.window.start + elapsed()),
+            );
+            next.liveWindow = raw.liveWindow;
+            next.window = raw.window;
+            if (raw.timeshift) {
+                next.source = raw.source;
+                next.timeshift = true;
+                next.expiresAt = host.now() / 1000 + LIVE_TIMESHIFT_TTL;
+            }
+            return next;
+        }
+        function cacheKey(channel, source, q, window) {
+            return (
                 channel.id +
                 "|" +
                 source +
                 "|" +
                 (q.rate || "36p") +
                 "|" +
-                (window ? window.start + ":" + window.end : "live");
-            const saved = cache.get(key);
-            if (
-                !force &&
-                saved &&
-                saved.until > host.now() / 1000 &&
-                saved.result.expiresAt > host.now() / 1000 + 5
-            )
+                (window ? window.start + ":" + window.end : "live")
+            );
+        }
+        // ---- 来源选择 + 结果缓存 ----
+        async function resolveSource(channel, q, force = false) {
+            const source = q.source || "auto";
+            if (!["auto", "device", "bk", "jce", "fallback"].includes(source)) throw error("Unknown source");
+            // 内置表已有投屏 LiveID 的频道不必等频道目录：冷启动时目录请求要 0.3～3 秒。
+            if (!deviceIDs[channel.id]) await ensureDirectory();
+            const window = windowQuery(q, Math.floor(host.now() / 1000));
+            if (window && !channels.catchup.has(channel.id)) throw error("Catchup is unavailable for this channel", 422);
+            if (window && source === "device") throw error("Catchup requires the BK source", 422);
+            const key = cacheKey(channel, source, q, window);
+            const saved = cache.get(key),
+                now = host.now() / 1000;
+            // 设备线路的结果比 expiresAt 多留一小段（DEVICE_GRACE）：让代理在取清单时触发续期，
+            // 续期结果会回写缓存；否则每到一次期，/live 重载和代理续期里都会各解析一遍。
+            if (!force && saved && saved.until > now && (saved.result.source === "device" || saved.result.expiresAt > now + 5))
                 return saved.result;
             if (pending.has(key)) return pending.get(key);
             if (pending.size >= 8) throw error("Resolver concurrency limit reached", 503);
@@ -586,64 +1076,19 @@
                 if (window) {
                     if (!channels.catchup.has(channel.id)) throw error("Catchup is unavailable for this channel", 422);
                     result = await resolveBKCatchup(channel, window.start);
-                } else if (source === "jce") result = await resolveLiveinfoLive(channel);
-                else if (source === "bk") result = await resolveBKLive(channel);
-                else if (source === "device") result = await device.resolve(channel, q.rate || "36p", deviceLiveId(channel));
-                else if (deviceLiveId(channel)) {
-                    try {
-                        result = await device.resolve(channel, q.rate || "36p", deviceLiveId(channel));
-                    } catch (e) {
-                        host.log(
-                            "DEVICE fallback channel=" +
-                            channel.id +
-                            " stage=" +
-                            (e.stage || "device") +
-                            " code=" +
-                            (e.code ?? "none") +
-                            " business=" +
-                            (e.businessCode ?? "none"),
-                        );
-                        // 云端 400/冷却只说明 device 通道暂不可用，BK 票据仍可正常取流，继续兜底。
-                        result = await resolveBKLive(channel);
-                        result.fallback = {
-                            from: "device",
-                            stage: e.stage || "device",
-                            code: e.code ?? null,
-                            httpStatus: e.httpStatus ?? null,
-                            businessCode: e.businessCode ?? null,
-                            retryAt: host.now() / 1000 + Math.max(5, device.status().cooldown / 1000),
-                            cause: device.status().lastFailure,
-                            reason: String(e.message)
-                                .replace(/https?:\/\/[^\s]+/g, "[URL]")
-                                .slice(0, 200),
-                        };
-                    }
-                } else {
+                } else if (source === "jce")
+                    result = await withQuickRetry("LIVEINFO", channel, () => resolveLiveinfoLive(channel));
+                else if (source === "bk") result = await withQuickRetry("BK", channel, () => resolveBKLive(channel));
+                else if (source === "fallback") result = await resolveFallbackLive(channel, {}, "device");
+                else if (source === "device") result = await resolveDevice(channel, q.rate || "36p", deviceLiveId(channel));
+                else if (deviceLiveId(channel)) result = await resolveDeviceChannel(channel, q, saved);
+                else {
                     // 官方 liveinfo 是卫视直播主路；改走它是因为 JCE 直播通道已死（返回码 0、无地址）。
                     try {
-                        result = await resolveLiveinfoLive(channel);
+                        result = await withQuickRetry("LIVEINFO", channel, () => resolveLiveinfoLive(channel));
                     } catch (e) {
-                        host.log(
-                            "LIVEINFO fallback channel=" +
-                            channel.id +
-                            " stage=" +
-                            (e.stage || "liveinfo") +
-                            " code=" +
-                            (e.code ?? "none") +
-                            " business=" +
-                            (e.businessCode ?? "none"),
-                        );
-                        result = await resolveBKLive(channel);
-                        result.fallback = {
-                            from: "liveinfo",
-                            stage: e.stage || "liveinfo",
-                            code: e.code ?? null,
-                            businessCode: e.businessCode ?? null,
-                            retryAt: host.now() / 1000 + 30,
-                            reason: String(e.message)
-                                .replace(/https?:\/\/[^\s]+/g, "[URL]")
-                                .slice(0, 200),
-                        };
+                        host.log("LIVEINFO fallback channel=" + channel.id + " " + describe(e));
+                        result = await resolveFallbackLive(channel, e, "liveinfo");
                     }
                 }
                 if (window) result.window = window;
@@ -653,7 +1098,7 @@
                 result.credentialHosts = HOSTS;
                 cache.set(key, {
                     result,
-                    until: result.fallback ? Math.min(result.expiresAt, result.fallback.retryAt) : result.expiresAt,
+                    until: result.expiresAt + (result.source === "device" ? DEVICE_GRACE : 0),
                 });
                 if (cache.size > 128) cache.delete(cache.keys().next().value);
                 return result;
@@ -666,16 +1111,28 @@
             const channel = channels.find(request.channelID);
             if (!channel) throw error("Unknown channel", 404);
             const q = request.query || {};
-            const raw = await resolveSource(channel, q);
+            let raw = await resolveSource(channel, q);
             const key = channel.id + "|" + JSON.stringify(q);
             let media = mediaCache.get(key);
-            const binding = JSON.stringify({ url: raw.url, headers: raw.headers, source: raw.source });
-            if (
-                !media ||
-                !h.media.isOpen(media.sessionID) ||
-                media.expiresAt <= h.now() / 1000 ||
-                media.binding !== binding
-            ) {
+            const bindingOf = (value) =>
+                JSON.stringify({ url: value.url, headers: value.headers, source: value.source });
+            const reusable = () =>
+                media && h.media.isOpen(media.sessionID) && media.expiresAt > h.now() / 1000 && media.binding === bindingOf(raw);
+            // 正在播放：这个地址刚才还在发给同一个播放器。会话每 90 秒换一个，所以不能只看会话能否复用。
+            const playing = () =>
+                !!media && media.binding === bindingOf(raw) && h.now() - media.servedAt < PLAYING_WINDOW_MS;
+            // 会话已经不在、缓存的设备线路地址也过了期（换走又换回）：先在这里换新地址，走解析
+            // 路径的续用 / 兜底逻辑；会话还在就原样交给代理，由它在取清单时续期。
+            if (raw.source === "device" && !reusable() && raw.expiresAt <= h.now() / 1000 + 5)
+                raw = await resolveSource(channel, q, true);
+            if (raw.source === "device") {
+                const hurried = !!media && media.binding === bindingOf(raw) && h.now() - media.servedAt < RELOAD_HURRY_MS;
+                raw = await revalidateDevice(channel, q, raw, playing(), hurried);
+            }
+            const binding = bindingOf(raw);
+            // 会话续期换了地址就回写 media.binding / media.current：之后 /live 重载仍复用本会话，
+            // 后台换地址（renewEarly）也以 media.current 为准。
+            if (!reusable()) {
                 const options = {
                     channelID: channel.id,
                     manifestURL: raw.url,
@@ -687,28 +1144,24 @@
                         let next;
                         if (raw.liveWindow && (raw.source === "BK catchup" || raw.timeshift)) {
                             // 窗口随播放时间前移，保持分片序列号连续；直播时移窗口同时续期。
-                            const elapsed = Math.max(0, Math.floor((h.now() - raw.startedAt) / 1000));
-                            next =
-                                raw.source === "liveinfo live"
-                                    ? await resolveLiveinfoCatchup(channel, raw.window.start + elapsed)
-                                    : await resolveBKCatchup(channel, raw.window.start + elapsed);
-                            next.liveWindow = raw.liveWindow;
-                            next.window = raw.window;
-                            if (raw.timeshift) {
-                                next.source = raw.source;
-                                next.timeshift = true;
-                                next.expiresAt = h.now() / 1000 + LIVE_TIMESHIFT_TTL;
-                            }
+                            next = await refreshWindow(
+                                channel,
+                                raw,
+                                () => Math.max(0, Math.floor((h.now() - raw.startedAt) / 1000)),
+                            );
                         } else if (raw.liveWindow) next = await refreshJCELive(channel);
+                        else if (raw.source === "device") next = await refreshDevice(channel, q, media.current || raw);
                         else
                             next = await resolveSource(
                                 channel,
-                                Object.assign({}, q, {
-                                    source: raw.source === "BK live" ? "bk" : raw.source === "device" ? "device" : "jce",
-                                }),
+                                Object.assign({}, q, { source: raw.source === "BK live" ? "bk" : "jce" }),
                                 true,
                             );
                         if (next.source !== raw.source) throw error("Source changed; resolve a new media session", 409);
+                        if (raw.source === "device") {
+                            media.binding = bindingOf(next);
+                            media.current = next;
+                        }
                         const update = Object.assign({}, next, { manifestURL: next.url });
                         if (!raw.liveWindow) {
                             update.manifestURLs = next.candidates;
@@ -740,20 +1193,27 @@
                     channelID: channel.id,
                     liveWindow: !!raw.liveWindow,
                 });
-                media = Object.assign(opened, { expiresAt: h.now() / 1000 + 90, binding });
+                media = Object.assign(opened, { expiresAt: h.now() / 1000 + 90, binding, source: raw.source });
+                media.current = raw;
                 mediaCache.set(key, media);
                 if (mediaCache.size > 32) {
                     const oldest = mediaCache.keys().next().value;
                     mediaCache.delete(oldest);
                 }
             }
+            media.servedAt = h.now();
+            if (raw.source === "device") renewEarly(channel, media, q);
             const result = Object.assign({}, raw, media, {
                 expiresAt: raw.expiresAt,
                 resolvedAt: new Date(h.now()).toISOString(),
             });
             delete result.binding;
+            delete result.servedAt;
+            delete result.current;
+            delete result.checking;
             return result;
         }
+
     }
 
     /*
@@ -951,7 +1411,7 @@
                 })
                 .join("&");
         }
-        function upstreamRequest(channel, playbacktime, hostBase) {
+        function upstreamRequest(channel, playbacktime, hostBase, timeoutSeconds) {
             var key = createCKey(channel.channelID, Math.floor(Date.now() / 1000), nativeRandomBytes);
             var values = {
                 atime: "120",
@@ -999,7 +1459,7 @@
                 url: hostBase + queryString(values),
                 method: "GET",
                 headers: { "User-Agent": "qqlive", "Accept": "application/json" },
-                timeoutSeconds: 15,
+                timeoutSeconds: timeoutSeconds || 15,
             };
         }
         function sanitizedDiagnostic(value) {
@@ -1124,11 +1584,11 @@
         }
 
         // ---- BK 解析主流程：----
-        function resolveChannel(channel, playbacktime, hostBase, label) {
+        function resolveChannel(channel, playbacktime, hostBase, label, timeoutSeconds) {
             log(label + " resolve start: " + channel.id + " (" + channel.definition + ")");
             var result = Promise.resolve()
                 .then(function () {
-                    return http(upstreamRequest(channel, playbacktime, hostBase));
+                    return http(upstreamRequest(channel, playbacktime, hostBase, timeoutSeconds));
                 })
                 .then(function (response) {
                     if (response.status < 200 || response.status > 299) throw new Error("源站 HTTP " + response.status);
@@ -1193,11 +1653,12 @@
 
         // ---- 导出给服务入口 ----
         return {
-            resolve: function (channel, playbacktime) {
-                return resolveChannel(channel, playbacktime, BK_HOST, "BK");
+            // timeoutSeconds 可省略（默认 15）；续期与起播的关键路径上传较短的值。
+            resolve: function (channel, playbacktime, timeoutSeconds) {
+                return resolveChannel(channel, playbacktime, BK_HOST, "BK", timeoutSeconds);
             },
-            resolveLiveinfo: function (channel, playbacktime) {
-                return resolveChannel(channel, playbacktime, LIVEINFO_HOST, "liveinfo");
+            resolveLiveinfo: function (channel, playbacktime, timeoutSeconds) {
+                return resolveChannel(channel, playbacktime, LIVEINFO_HOST, "liveinfo", timeoutSeconds);
             },
             prewarm: prewarmPlayback,
             testing: {
@@ -1381,7 +1842,14 @@
             blockedUntil = 0,
             lastFailure = null,
             liveBad = 0,
-            cloudWarning = null;
+            cloudWarning = null,
+            renewing = null,
+            renewNotBefore = 0;
+        // 服务端会话按 2 小时有效期处理：到点要重新 app/start。临近到期时在后台先换好新会话，
+        // 否则下一次换台要在关键路径上等重建（5～7 秒）。
+        const SESSION_TTL_MS = 7200000,
+            SESSION_RENEW_AT_MS = 5700000,
+            SESSION_RENEW_RETRY_MS = 600000;
         const responses = new WeakMap();
         const links = new Map(),
             mediaLinks = new Map();
@@ -1729,9 +2197,36 @@
                 Object.assign(e, responses.get(v) || {}, { responseType: "json" });
                 throw e;
             }
+            if (host.now() - s.created >= SESSION_RENEW_AT_MS && host.now() >= renewNotBefore && !renewing) renew();
         }
         function heartbeat() {
             return transaction(heartbeatCurrent);
+        }
+        // 后台换新会话（不占换台的关键路径）。失败时不动仍在有效期内的旧会话，稍后再试；
+        // 旧会话真到 2 小时还没换成功，仍由 ensure() 按需重建。
+        function renew() {
+            if (renewing) return renewing;
+            const previous = session;
+            renewing = transaction(async () => {
+                try {
+                    await bootstrap();
+                    host.log("DEVICE session renewed");
+                } catch (e) {
+                    if (previous && host.now() - previous.created < SESSION_TTL_MS) session = previous;
+                    if (e && (e.httpStatus === 400 || e.businessCode === 400)) {
+                        identity = createIdentity(host);
+                        persist();
+                        host.log("DEVICE rotate identity after HTTP 400 (renew)");
+                    }
+                    blockedUntil = 0;
+                    renewNotBefore = host.now() + SESSION_RENEW_RETRY_MS;
+                    rememberFailure(e);
+                    host.log("DEVICE renew deferred stage=" + (e.stage || "device") + " " + String(e.message).slice(0, 80));
+                }
+            }).finally(() => {
+                renewing = null;
+            });
+            return renewing;
         }
         async function bootstrap() {
             const context = JSON.parse(JSON.stringify(identity)),
@@ -1874,6 +2369,8 @@
                 httpStatus: e.httpStatus ?? null,
                 businessCode: e.businessCode ?? null,
                 responseType: e.responseType || null,
+                // 网关限流（HTTP 400）：要换设备身份才能恢复，不适合自动重试。
+                gated: !!(e && (e.httpStatus === 400 || e.businessCode === 400)),
                 at: host.now() / 1000,
                 retryAt: blockedUntil / 1000,
             };
@@ -1881,7 +2378,7 @@
         async function ensure() {
             lastAccess = host.now();
             if (initializing) return initializing;
-            if (session && host.now() - session.created < 7200000) return session;
+            if (session && host.now() - session.created < SESSION_TTL_MS) return session;
             if (host.now() < blockedUntil) {
                 const reason = lastFailure
                     ? " after " +
@@ -2121,7 +2618,14 @@
         function prewarm() {
             return transaction(async () => {
                 lastAccess = host.now();
-                await ensure();
+                const s = await ensure();
+                // 顺手取一张 appSecret：之后首个频道只剩 live/01 → VDN 两步。
+                if (reusableAppSecret(s)) return;
+                try {
+                    await appSecret(s);
+                } catch (_) {
+                    // 取不到也无妨，解析时按常规流程再取。
+                }
             });
         }
         return {
@@ -2142,6 +2646,8 @@
             stop: () => {
                 persist();
                 session = null;
+                renewing = null;
+                renewNotBefore = 0;
                 links.clear();
                 mediaLinks.clear();
             },
@@ -2605,11 +3111,24 @@
         }
         // ---- 频道目录：JCE 25328（每个频道的直播 LiveID / 流编号都在这里）----
         const DIRECTORY_TTL = 6 * 3600 * 1000;
+        // 宿主 storage.set 存的是 JSON.stringify 的结果，get 回来的是文本而不是对象
+        //（对象还可能被再包一层字符串）；不认文本的话持久化的目录缓存永远不会命中。
+        function storedJSON(key) {
+            let value = h.storage.get(key);
+            for (let i = 0; i < 2 && typeof value === "string"; i++) {
+                try {
+                    value = JSON.parse(value);
+                } catch (_) {
+                    break;
+                }
+            }
+            return value && typeof value === "object" ? value : null;
+        }
         async function directory() {
             const now = host.now();
             if (directoryCache && now - directoryAt < DIRECTORY_TTL) return directoryCache;
             try {
-                const saved = host.storage.get("channel-directory-v2");
+                const saved = storedJSON("channel-directory-v2");
                 if (saved && saved.v === 2 && typeof saved.at === "number" && now - saved.at < DIRECTORY_TTL && Array.isArray(saved.list)) {
                     directoryCache = saved;
                     directoryAt = saved.at;
