@@ -239,6 +239,7 @@
             DEVICE_TWICE_COOLDOWN = 600, // 秒；接连第二次失败的冷却
             DEVICE_REPEAT_COOLDOWN = 1800, // 秒；接连三次以上，或两家 CDN 都打不开过这条流的冷却
             DEVICE_START_DEADLINE = 2.5, // 秒；设备线路独占等待的上限，到点还没好就并行起兜底，谁先成功用谁
+            DEVICE_SWITCH_GRACE = 1, // 秒；换台取消上一个频道的解析后，新频道的期限补回被它占去的控制面间隔
             DEVICE_RECHECK_GAP = 60, // 秒；后台复核设备线路的最小间隔
             DEVICE_ERROR_COOLDOWN = 90, // 秒；协议层按频道失败的冷却
             DEVICE_VERIFY_TTL = 30, // 秒；刚探活过的地址在此期间内复用不再探
@@ -258,7 +259,9 @@
             directoryTask = null,
             directoryRetryAt = 0,
             directoryLoggedAt = null,
-            lastChannelId = "";
+            lastChannelId = "",
+            activeChannelId = "", // 播放器最近请求的频道（/live 进来的）；换台时取消其它频道未完成的设备解析
+            switchCancelAt = 0;
 
         // =================================================================
         //  宿主调用的接口：方法名由契约规定，右边是本脚本里的实现函数
@@ -360,6 +363,17 @@
                 host.storage.set("ysp-last-channel", id);
             } catch (_) { }
         }
+        // 换台：前一个频道还没完成的设备解析已经没人要了，取消它，把设备控制面的串行队列让给
+        // 新频道——不取消的话新频道要排在它后面，常在 2.5 秒期限处落到兜底来源。
+        function noteChannelSwitch(id) {
+            if (!id || id === activeChannelId) return;
+            activeChannelId = id;
+            const cancelled = device.cancelResolves(id);
+            if (cancelled) {
+                switchCancelAt = host.now();
+                host.log("DEVICE cancel on switch to=" + id + " pending=" + cancelled);
+            }
+        }
         // 预热完成后顺手把上次看的台解析好放进缓存：解析走的是和 /live 请求完全相同的路径
         // （同一个 pending、同样的起播期限与兜底），所以只有更快，不会更慢——首个 /live 回来时
         // 要么地址已经现成，要么直接共用这次解析，不再等 live/01 → VDN。
@@ -367,13 +381,17 @@
             const id = lastChannelId,
                 channel = id && channels.find(id);
             if (!channel || pending.has(cacheKey(channel, "auto", {}, null))) return;
+            // 播放器已经切到别的台了就别预取旧台了，白占设备控制面的队列。
+            if (activeChannelId && activeChannelId !== id) return;
             const started = host.now();
             resolveSource(channel, {}).then(
                 (r) =>
                     host.log(
                         "prefetch channel=" + id + " source=" + r.source + " " + Math.round(host.now() - started) + "ms",
                     ),
-                (e) => host.log("prefetch channel=" + id + " failed " + describe(e)),
+                (e) => {
+                    if (!e.cancelled) host.log("prefetch channel=" + id + " failed " + describe(e));
+                },
             );
         }
         function serviceStatus() {
@@ -847,6 +865,8 @@
             try {
                 result = await device.resolve(channel, rate, liveId);
             } catch (e) {
+                // 换台取消不算失败：不记冷却也不动健康度。
+                if (e.cancelled) throw e;
                 // 设备会话整体的冷却由设备模块自己管，这里只记频道级：同一个台连着重试时，
                 // 别每次都先赔上 1～3 个控制请求再去兜底。
                 if (e.stage !== "device/cooldown") markDeviceBad(channel, DEVICE_ERROR_COOLDOWN, describe(e), "error");
@@ -967,11 +987,16 @@
                     (result) => ({ result }),
                     (e) => ({ error: e }),
                 );
+                // 换台取消上一个频道时，它刚发出的控制请求会按 1 秒间隔拖住新频道的 live/01；
+                // 这段等待不是新频道自己的，期限补回来，否则新频道常在期限处落到 liveinfo。
+                const bonus = host.now() - switchCancelAt < 300 ? DEVICE_SWITCH_GRACE * 1000 : 0;
                 const first = await Promise.race([
                     attempt,
-                    host.scheduler.sleep(DEVICE_START_DEADLINE * 1000).then(() => null),
+                    host.scheduler.sleep(DEVICE_START_DEADLINE * 1000 + bonus).then(() => null),
                 ]);
                 if (first && first.result) return first.result;
+                // 换台取消：这个频道已经没人要了，别再为它起兜底或续用旧地址。
+                if (first && first.error && first.error.cancelled) throw first.error;
                 if (first) return await deviceFallback(channel, previous, first.error);
                 // 旧地址还通就续用一小段（缓存的地址刚好过期、新地址还没换到时）。
                 const kept = await keepDeviceAlive(channel, previous);
@@ -997,6 +1022,7 @@
                 // 兜底先失败了：再等设备线路，赶不上就把错误抛出去。
                 const late = await attempt;
                 if (late && late.result) return late.result;
+                if (late && late.error && late.error.cancelled) throw late.error;
                 host.log("DEVICE fallback channel=" + channel.id + " " + describe((late && late.error) || raced.error));
                 throw (late && late.error) || raced.error || error("Resolve failed", 502);
             }
@@ -1064,6 +1090,7 @@
                     host.log("DEVICE address renewed channel=" + channel.id + " after " + reason);
                     return next;
                 } catch (e) {
+                    if (e.cancelled) throw e;
                     host.log("DEVICE renew failed channel=" + channel.id + " " + describe(e));
                 }
             }
@@ -1124,7 +1151,7 @@
                 // 下一次 /live 重载立刻复核旧地址：它若也已被拒，要尽快换来源，而不是等满 30 秒。
                 current.verifiedAt = 0;
                 current.recheckAt = 0;
-                host.log("DEVICE refresh deferred channel=" + channel.id + " " + describe(e));
+                if (!e.cancelled) host.log("DEVICE refresh deferred channel=" + channel.id + " " + describe(e));
                 return current;
             }
         }
@@ -1152,7 +1179,10 @@
                     media.current = next;
                     host.log("DEVICE address renewed in background channel=" + channel.id);
                 })
-                .catch((e) => host.log("DEVICE background renew deferred channel=" + channel.id + " " + describe(e)))
+                .catch((e) => {
+                    if (!e.cancelled)
+                        host.log("DEVICE background renew deferred channel=" + channel.id + " " + describe(e));
+                })
                 .finally(() => {
                     media.renewing = false;
                 });
@@ -1244,6 +1274,7 @@
         async function resolvePlayback(request, h) {
             const channel = channels.find(request.channelID);
             if (!channel) throw error("Unknown channel", 404);
+            noteChannelSwitch(channel.id);
             const q = request.query || {};
             let raw = await resolveSource(channel, q);
             const key = channel.id + "|" + JSON.stringify(q);
@@ -1979,7 +2010,8 @@
             liveBad = 0,
             cloudWarning = null,
             renewing = null,
-            renewNotBefore = 0;
+            renewNotBefore = 0,
+            resolveTokens = new Map(); // 频道 id → 尚未完成的解析令牌（换台时取消）
         // 服务端会话按 2 小时有效期处理：到点要重新 app/start。临近到期时在后台先换好新会话，
         // 否则下一次换台要在关键路径上等重建（5～7 秒）。
         const SESSION_TTL_MS = 7200000,
@@ -2211,6 +2243,41 @@
             transactions = pending.catch(() => { });
             return pending;
         }
+        // 换台时取消上一个频道还没完成的设备解析：它每步之间还要隔 1 秒，后面还有 VDN 与清单探活，
+        // 不取消就会占着串行队列拖慢新频道（新频道常在 2.5 秒期限处落到兜底来源）。
+        function makeResolveToken(channelId) {
+            const token = { channelId, cancelled: false };
+            token.signal = new Promise((_, reject) => {
+                token.fire = () => reject(cancelledError());
+            });
+            token.signal.catch(() => { });
+            return token;
+        }
+        function cancelledError() {
+            const e = fail("device/cancelled", "Device resolve cancelled: channel switched");
+            e.cancelled = true;
+            return e;
+        }
+        function checkToken(token) {
+            if (token && token.cancelled) throw cancelledError();
+        }
+        // 等待期间被取消要立刻放行串行队列，不能等睡满 1 秒。
+        function withToken(promise, token) {
+            return token ? Promise.race([promise, token.signal]) : promise;
+        }
+        function cancelResolves(exceptChannelId) {
+            let count = 0;
+            for (const [id, tokens] of resolveTokens) {
+                if (id === exceptChannelId) continue;
+                for (const token of tokens) {
+                    if (token.cancelled) continue;
+                    token.cancelled = true;
+                    token.fire();
+                    count++;
+                }
+            }
+            return count;
+        }
         async function post(
             stage,
             url,
@@ -2220,9 +2287,11 @@
             slash = false,
             cloudResponse = false,
             context = identity,
+            token = null,
         ) {
             const wait = 1000 - (host.now() - lastControl);
-            if (lastControl && wait > 0) await host.scheduler.sleep(wait);
+            if (lastControl && wait > 0) await withToken(host.scheduler.sleep(wait), token);
+            checkToken(token);
             // app/start must create its fingerprint and timestamp after the pacing wait.
             const payload = typeof body === "function" ? body() : body;
             const additional = typeof extra === "function" ? extra() : extra;
@@ -2581,7 +2650,7 @@
         function reusableAppSecret(s) {
             return s.appSecret && host.now() - s.appSecretUsedAt < APP_SECRET_IDLE_MS ? s.appSecret : null;
         }
-        async function appSecret(s) {
+        async function appSecret(s, token = null) {
             const cached = reusableAppSecret(s);
             if (cached) return cached;
             const two = await post(
@@ -2593,6 +2662,7 @@
                 false,
                 false,
                 s.identity,
+                token,
             );
             const secretValue =
                 typeof two.data === "string" ? two.data : two.data && (two.data.appSecret || two.data.app_secret);
@@ -2601,7 +2671,7 @@
             s.appSecretUsedAt = host.now();
             return s.appSecret;
         }
-        async function vdnStream(s, raw, secret) {
+        async function vdnStream(s, raw, secret, token = null) {
             const random = host.randomHex(4) + "-0000-" + host.randomHex(2) + "-0000-00000000" + host.randomHex(2);
             const sign = host.crypto.digest("md5", AK + secret + random);
             const vdn = await post(
@@ -2616,6 +2686,7 @@
                 false,
                 false,
                 s.identity,
+                token,
             );
             if (String(vdn.succeed).replace(/"/g, "") !== "1" || typeof vdn.url !== "string" || !/^https?:\/\//.test(vdn.url))
                 throw fail("VDN", "VDN returned no final URL", resultCode(vdn));
@@ -2623,11 +2694,22 @@
         }
         // ---- 直播解析（服务入口调用）----
         function resolve(channel, rate = "36p", liveId = "") {
-            return transaction(() => resolveCurrent(channel, rate, liveId));
+            const token = makeResolveToken(channel.id);
+            let tokens = resolveTokens.get(channel.id);
+            if (!tokens) resolveTokens.set(channel.id, (tokens = new Set()));
+            tokens.add(token);
+            return transaction(() => {
+                checkToken(token);
+                return resolveCurrent(channel, rate, liveId, token);
+            }).finally(() => {
+                tokens.delete(token);
+                if (!tokens.size && resolveTokens.get(channel.id) === tokens) resolveTokens.delete(channel.id);
+            });
         }
-        async function resolveCurrent(channel, rate, liveIdOverride) {
+        async function resolveCurrent(channel, rate, liveIdOverride, token = null) {
             const liveId = liveIdOverride || LIVE_IDS[channel.id] || "";
             if (!liveId) throw fail("device/channel", "Device route unavailable for this channel", null, 422);
+            checkToken(token);
             lastAccess = host.now();
             for (const [key, time] of links)
                 if (
@@ -2640,7 +2722,8 @@
                 const oldest = Array.from(links.entries()).sort((a, b) => a[1] - b[1])[0];
                 if (oldest) links.delete(oldest[0]);
             }
-            const s = await ensure();
+            const s = await withToken(ensure(), token);
+            checkToken(token);
             try {
                 const one = await post(
                     "live/01",
@@ -2661,6 +2744,7 @@
                     false,
                     false,
                     s.identity,
+                    token,
                 );
                 liveBad = 0;
                 const videos = one.data && (one.data.videoList || one.data.videos);
@@ -2678,15 +2762,17 @@
                     candidates.map((v) => safeRate(v.rate)).join(","),
                 );
                 const raw = /^https?:\/\//.test(video.url) ? video.url : decrypt(video.url, s.key);
+                checkToken(token);
                 let signed;
                 const reused = !!reusableAppSecret(s);
                 try {
-                    signed = await vdnStream(s, raw, await appSecret(s));
+                    signed = await vdnStream(s, raw, await appSecret(s, token), token);
                 } catch (e) {
+                    if (e.cancelled) throw e;
                     if (!reused) throw e;
                     host.log("DEVICE appSecret reuse rejected stage=" + (e.stage || "VDN") + "; refreshing live/02");
                     s.appSecret = null;
-                    signed = await vdnStream(s, raw, await appSecret(s));
+                    signed = await vdnStream(s, raw, await appSecret(s, token), token);
                 }
                 s.appSecretUsedAt = host.now();
                 const { vdn, sign, random } = signed;
@@ -2712,6 +2798,7 @@
                     resolutionVerified: false,
                 };
             } catch (e) {
+                if (e.cancelled) throw e;
                 if (e.stage === "decrypt" || [400, 401, 403].includes(e.code)) {
                     session = null;
                     blockedUntil = host.now() + 5000;
@@ -2789,6 +2876,7 @@
             start,
             prewarm,
             resolve,
+            cancelResolves,
             mediaActivity,
             liveIDs: LIVE_IDS,
             heartbeat,
