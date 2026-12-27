@@ -3,8 +3,8 @@
   "declarationVersion": 1,
   "manifest": {
     "id": "ysp-live",
-    "name": "YSP Live v20261226",
-    "version": "v20261226",
+    "name": "YSP Live v20261227",
+    "version": "v20261227",
     "apiVersion": 3,
     "externalXMLTV": [
       "https://epg.zsdc.eu.org/t.xml.gz",
@@ -238,24 +238,27 @@
             DEVICE_MEMORY = 1800, // 秒；上次冷却结束后这么久之内又失败才算“连续”，中途成功一次就从头数
             DEVICE_TWICE_COOLDOWN = 600, // 秒；接连第二次失败的冷却
             DEVICE_REPEAT_COOLDOWN = 1800, // 秒；接连三次以上，或两家 CDN 都打不开过这条流的冷却
-            DEVICE_START_DEADLINE = 5, // 秒；解析时等设备线路结果最多这么久，超时先走兜底把画面出来
+            DEVICE_START_DEADLINE = 2.5, // 秒；设备线路独占等待的上限，到点还没好就并行起兜底，谁先成功用谁
             DEVICE_RECHECK_GAP = 60, // 秒；后台复核设备线路的最小间隔
             DEVICE_ERROR_COOLDOWN = 90, // 秒；协议层按频道失败的冷却
             DEVICE_VERIFY_TTL = 30, // 秒；刚探活过的地址在此期间内复用不再探
             DEVICE_RECHECK_DELAY = 10, // 秒；播放中探活超时后，隔这么久再确认一次
             DEVICE_RENEW_GAP = 15, // 秒；刚解析过（不论成败）的频道，这段时间内不重复解析
-            DEVICE_RENEW_AHEAD = 60, // 秒；播放中的地址还剩这么多时间到期时，后台先换新地址
+            DEVICE_RENEW_AHEAD = 120, // 秒；播放中的地址还剩这么多时间到期时，后台先换新地址
             DEVICE_RENEW_FRESH = 45, // 秒；地址是这么久内刚换的，续期时就不再换
             DEVICE_GRACE = 20, // 秒；拿不到新地址时旧地址的宽限期，过后再试
             PLAYING_WINDOW_MS = 45000, // 毫秒；清单重载间隔小于它就算“正在播放”
             WINDOW_RETRY_MS = 1500, // 毫秒；窗口来源失败用时不超过它才原地重试
             RELOAD_HURRY_MS = 1500, // 毫秒；两次 /live 重载间隔小于它，说明上一次没取成
             CONTROL_TIMEOUT = 6, // 秒；BK / liveinfo 在起播与续期关键路径上的单次超时
-            deviceTriedAt = new Map(); // 频道 → 最近一次设备线路解析的起点（epoch 秒）
+            deviceTriedAt = new Map(), // 频道 → 最近一次设备线路解析的起点（epoch 秒）
+            lateDevice = new Map(), // 频道 → 兜底先胜出后才解析成功的设备线路结果（下次换回这个台直接用）
+            DEVICE_URLS_KEY = "device-urls-v1"; // 跨重启存下来的设备线路地址
         let host,
             directoryTask = null,
             directoryRetryAt = 0,
-            directoryLoggedAt = null;
+            directoryLoggedAt = null,
+            lastChannelId = "";
 
         // =================================================================
         //  宿主调用的接口：方法名由契约规定，右边是本脚本里的实现函数
@@ -264,8 +267,8 @@
             // 须与文件开头的声明块一致，宿主会校验。
             manifest: {
                 id: "ysp-live",
-                name: "YSP Live v20261226",
-                version: "v20261226",
+                name: "YSP Live v20261227",
+                version: "v20261227",
                 apiVersion: 3,
                 externalXMLTV: ["https://epg.zsdc.eu.org/t.xml.gz", "https://epg.pw/xmltv/epg_CN.xml.gz"],
                 networkHosts: HOSTS,
@@ -301,11 +304,14 @@
         // ---- 生命周期 ----
         function startService(h) {
             host = h;
+            lastChannelId = storedText("ysp-last-channel");
             loadDeviceHealth();
+            loadDeviceUrls();
             device.start(h);
             jce.start(h);
-            // 预热不等结果：设备会话（app/start → cloud/get → heartbeat → live/02）与频道目录
-            // 并行准备。以前首个频道要串行走完这些，冷启动 7～9 秒；预热后只剩 live/01 → VDN。
+            // 预热不等结果：设备会话（app/start → live/02）与频道目录并行准备，完成后再把
+            // 上次看的台先解析好。以前首个频道要串行走完 app/start → cloud/get → heartbeat → live/02，
+            // 冷启动 7～9 秒。
             prewarmWithRetry();
         }
         // 保存设备身份并清空所有缓存。
@@ -328,16 +334,47 @@
         // （HTTP 400）的不再自动重试：那要换设备身份，留给用户换台时按需重建。
         function prewarmWithRetry() {
             let attempts = 0;
-            const run = () =>
-                prewarmService().catch(() => {
-                    const failure = device.status();
-                    if (++attempts >= 5 || (failure.lastFailure && failure.lastFailure.gated)) return;
-                    host.scheduler.every("ysp-prewarm", 60000, () => {
-                        host.scheduler.cancel("ysp-prewarm");
-                        if (!device.status().sessionActive) run();
-                    });
-                });
+            const run = () => {
+                const task = prewarmService();
+                task.then(
+                    () => {
+                        if (device.status().sessionActive) prefetchLastChannel();
+                    },
+                    () => {
+                        const failure = device.status();
+                        if (++attempts >= 5 || (failure.lastFailure && failure.lastFailure.gated)) return;
+                        host.scheduler.every("ysp-prewarm", 60000, () => {
+                            host.scheduler.cancel("ysp-prewarm");
+                            if (!device.status().sessionActive) run();
+                        });
+                    },
+                );
+            };
             run();
+        }
+        // 记住最近成功解析的频道（跨重启持久化）。App 重新打开时播放器会自动续播上次的台。
+        function rememberChannel(id) {
+            if (!id || id === lastChannelId) return;
+            lastChannelId = id;
+            try {
+                host.storage.set("ysp-last-channel", id);
+            } catch (_) { }
+        }
+        // 预热完成后顺手把上次看的台解析好放进缓存：解析走的是和 /live 请求完全相同的路径
+        // （同一个 pending、同样的起播期限与兜底），所以只有更快，不会更慢——首个 /live 回来时
+        // 要么地址已经现成，要么直接共用这次解析，不再等 live/01 → VDN。
+        function prefetchLastChannel() {
+            const id = lastChannelId,
+                channel = id && channels.find(id);
+            if (!channel || pending.has(cacheKey(channel, "auto", {}, null))) return;
+            const started = host.now();
+            resolveSource(channel, {}).then(
+                (r) =>
+                    host.log(
+                        "prefetch channel=" + id + " source=" + r.source + " " + Math.round(host.now() - started) + "ms",
+                    ),
+                (e) => host.log("prefetch channel=" + id + " failed " + describe(e)),
+            );
         }
         function serviceStatus() {
             const cooling = [];
@@ -480,9 +517,11 @@
                             }
                         }
                         if (hit && hit.liveId && hit.cast !== false && deviceIDs[channel.id] !== hit.liveId) {
+                            // 只有之前已有直播 ID 且变了，按旧 ID 记下的设备线路冷却才不再成立。内置表没有的
+                            // 频道（CCTV6 等）第一次从目录补上 ID 不算变，不能清掉重启前存下的冷却。
+                            const known = !!deviceIDs[channel.id];
                             deviceIDs[channel.id] = hit.liveId;
-                            // 直播 ID 变了，之前按旧 ID 记下的设备线路冷却不再成立。
-                            deviceHealth.delete(channel.id);
+                            if (known) deviceHealth.delete(channel.id);
                             added++;
                         }
                     }
@@ -624,6 +663,17 @@
             }
             return value && typeof value === "object" ? value : null;
         }
+        function storedText(key) {
+            let value = host.storage.get(key);
+            for (let i = 0; i < 2 && typeof value === "string"; i++) {
+                try {
+                    value = JSON.parse(value);
+                } catch (_) {
+                    break;
+                }
+            }
+            return typeof value === "string" ? value : "";
+        }
         function loadDeviceHealth() {
             deviceHealth.clear();
             const saved = storedJSON("device-health-v1") || {},
@@ -649,6 +699,47 @@
             } catch (_) {
                 // 冷却只是优化，存不下不影响播放。
             }
+        }
+        // ---- 设备线路地址跨重启复用 ----
+        // 同一张投屏地址能用约 2 小时；App 被杀后重开、换台回到刚看过的台，直接用存下来的地址，
+        // 第一次 /live 只需复核一次清单（地址失效就换新地址 / 换来源）。
+        function loadDeviceUrls() {
+            const saved = storedJSON(DEVICE_URLS_KEY) || {},
+                now = host.now() / 1000;
+            let restored = 0;
+            for (const id of Object.keys(saved)) {
+                const r = saved[id];
+                if (!r || r.source !== "device" || typeof r.url !== "string" || !(Number(r.expiresAt) > now + 30)) continue;
+                const channel = channels.find(id);
+                if (!channel) continue;
+                r.channel = { id: channel.id, name: channel.name };
+                r.allowedHosts = HOSTS;
+                r.credentialHosts = HOSTS;
+                cache.set(cacheKey(channel, "auto", {}, null), { result: r, until: r.expiresAt + DEVICE_GRACE });
+                restored++;
+            }
+            if (restored) host.log("DEVICE addresses restored=" + restored);
+        }
+        function saveDeviceUrl(channel, result) {
+            if (!result || result.source !== "device") return;
+            const saved = storedJSON(DEVICE_URLS_KEY) || {},
+                now = host.now() / 1000;
+            for (const id of Object.keys(saved))
+                if (!saved[id] || !(Number(saved[id].expiresAt) > now + 30)) delete saved[id];
+            saved[channel.id] = result;
+            try {
+                host.storage.set(DEVICE_URLS_KEY, saved);
+            } catch (_) {
+                // 存不下只是下次慢一点。
+            }
+        }
+        function forgetDeviceUrl(channel) {
+            const saved = storedJSON(DEVICE_URLS_KEY) || {};
+            if (!saved[channel.id]) return;
+            delete saved[channel.id];
+            try {
+                host.storage.set(DEVICE_URLS_KEY, saved);
+            } catch (_) { }
         }
         function deviceCooling(channel) {
             const health = deviceHealth.get(channel.id);
@@ -686,6 +777,7 @@
             });
             for (const [id, item] of deviceHealth) if (item.until <= now) deviceHealth.delete(id);
             persistDeviceHealth();
+            forgetDeviceUrl(channel);
             host.log("DEVICE cooldown channel=" + channel.id + " " + Math.round(seconds) + "s reason=" + reason);
         }
         function hostOf(url) {
@@ -777,6 +869,7 @@
             if (previous) for (const [k, entry] of cache) if (entry.result === previous) cache.delete(k);
             cache.set(key, { result: next, until: next.expiresAt + DEVICE_GRACE });
             if (cache.size > 128) cache.delete(cache.keys().next().value);
+            saveDeviceUrl(channel, next);
         }
         // 缓存里的设备线路地址过期、又拿不到新地址时：旧地址还通就续用一小段。控制面
         // （live/01、VDN）偶发失败不该把正在正常播放的流切到别的来源。
@@ -835,6 +928,16 @@
                 host.media.isOpen(media.sessionID)
             );
         }
+        // 设备线路这次没成（协议层报错或清单探活不通）：新地址的清单都打不开时，旧地址是同一条流，
+        // 不必再探；其它情况旧地址还通就续用一小段，否则走兜底来源。
+        async function deviceFallback(channel, previous, failure) {
+            if (!(failure && failure.streamDead)) {
+                const kept = await keepDeviceAlive(channel, previous);
+                if (kept) return kept;
+            }
+            host.log("DEVICE fallback channel=" + channel.id + " " + describe(failure));
+            return await resolveFallbackLive(channel, failure, "device");
+        }
         // auto 来源、走设备线路的频道：设备线路 → liveinfo → BK。
         async function resolveDeviceChannel(channel, q, saved) {
             // 已经在兜底来源上播着：这一轮播放不再回设备线路。中途换来源，分片序号和时间戳
@@ -843,29 +946,59 @@
                 recheckDevice(channel, q);
                 return resolveFallbackLive(channel, { stage: "sticky", reason: "staying on fallback while playing" }, "device");
             }
+            const late = lateDevice.get(channel.id);
+            if (late && late.expiresAt > host.now() / 1000 + 5) {
+                lateDevice.delete(channel.id);
+                adoptDeviceResult(channel, cacheKey(channel, q.source || "auto", q, null), late, null);
+                host.log("DEVICE late result reused channel=" + channel.id);
+                return late;
+            }
             const rate = q.rate || "36p",
                 liveId = deviceLiveId(channel),
                 previous = saved && saved.result.source === "device" ? saved.result : null,
                 cooling = deviceCooling(channel),
                 remembered = deviceRemembered(channel);
             if (!cooling && !remembered) {
-                // 最多等 DEVICE_START_DEADLINE 秒：坏线路要等到探活超时，控制面偶发也要好几秒，
-                // 而起播等不起。超时先走兜底，设备线路的结果出来后自己记进健康度。
+                // 设备线路先独占等 DEVICE_START_DEADLINE 秒（顺利时 live/01 → VDN 约 1.9 秒）。
+                // 到点还没好，就同时起兜底来源、谁先成功用谁：冷启动时设备会话还没建好（整条链路
+                // 5 秒以上），晚高峰控制面偶发也慢，都不该干等到期限。换来源只发生在起播这一刻，
+                // 之后由 sticky 保持；设备线路之后才成功或失败只影响健康度，不改变这次的结果。
                 const attempt = resolveDevice(channel, rate, liveId).then(
                     (result) => ({ result }),
                     (e) => ({ error: e }),
                 );
-                const outcome = await Promise.race([attempt, host.scheduler.sleep(DEVICE_START_DEADLINE * 1000).then(() => null)]);
-                if (outcome && outcome.result) return outcome.result;
-                // 新地址的清单都打不开时，旧地址是同一条流，不必再探；其它情况旧地址还通就续用一小段。
-                if (!(outcome && outcome.error && outcome.error.streamDead)) {
-                    const kept = await keepDeviceAlive(channel, previous);
-                    if (kept) return kept;
-                }
-                host.log(
-                    "DEVICE fallback channel=" + channel.id + " " + (outcome && outcome.error ? describe(outcome.error) : "start deadline"),
+                const first = await Promise.race([
+                    attempt,
+                    host.scheduler.sleep(DEVICE_START_DEADLINE * 1000).then(() => null),
+                ]);
+                if (first && first.result) return first.result;
+                if (first) return await deviceFallback(channel, previous, first.error);
+                // 旧地址还通就续用一小段（缓存的地址刚好过期、新地址还没换到时）。
+                const kept = await keepDeviceAlive(channel, previous);
+                if (kept) return kept;
+                const failure = { stage: "deadline", reason: "device not ready in " + DEVICE_START_DEADLINE + "s" };
+                const fallback = resolveFallbackLive(channel, failure, "device").then(
+                    (result) => ({ result }),
+                    (e) => ({ error: e }),
                 );
-                return await resolveFallbackLive(channel, (outcome && outcome.error) || { stage: "deadline" }, "device");
+                const deviceOk = attempt.then((o) => (o && o.result ? o : null));
+                const raced = await Promise.race([deviceOk, fallback]);
+                if (raced && raced.result) {
+                    if (raced.result.source !== "device") {
+                        host.log("DEVICE hedge channel=" + channel.id + " source=" + raced.result.source);
+                        // 设备线路稍后才成功的，别白解析：留着下次换回这个台时直接用（进了缓存就中途换源，
+                        // 会跳，所以只在这里候着，换台重开时才用）。
+                        deviceOk.then((o) => {
+                            if (o && o.result) lateDevice.set(channel.id, o.result);
+                        });
+                    }
+                    return raced.result;
+                }
+                // 兜底先失败了：再等设备线路，赶不上就把错误抛出去。
+                const late = await attempt;
+                if (late && late.result) return late.result;
+                host.log("DEVICE fallback channel=" + channel.id + " " + describe((late && late.error) || raced.error));
+                throw (late && late.error) || raced.error || error("Resolve failed", 502);
             }
             // 冷却中，或最近失败过：这里不等设备线路（坏线路一等就是几秒）。旧地址还通就续用一小段，
             // 保持播放连续；冷却结束后在后台复核，恢复了下次起播就用回去。
@@ -1101,6 +1234,7 @@
                     until: result.expiresAt + (result.source === "device" ? DEVICE_GRACE : 0),
                 });
                 if (cache.size > 128) cache.delete(cache.keys().next().value);
+                if (result.source === "device") saveDeviceUrl(channel, result);
                 return result;
             })().finally(() => pending.delete(key));
             pending.set(key, task);
@@ -1202,6 +1336,7 @@
                 }
             }
             media.servedAt = h.now();
+            rememberChannel(channel.id);
             if (raw.source === "device") renewEarly(channel, media, q);
             const result = Object.assign({}, raw, media, {
                 expiresAt: raw.expiresAt,
@@ -1849,7 +1984,9 @@
         // 否则下一次换台要在关键路径上等重建（5～7 秒）。
         const SESSION_TTL_MS = 7200000,
             SESSION_RENEW_AT_MS = 5700000,
-            SESSION_RENEW_RETRY_MS = 600000;
+            SESSION_RENEW_RETRY_MS = 600000,
+            CLOUD_RECHECK_MS = 6 * 3600 * 1000,
+            DEVICE_URL_TTL = 1800; // 秒；设备线路地址的缓存有效期（实测同一张地址能用约 2 小时）
         const responses = new WeakMap();
         const links = new Map(),
             mediaLinks = new Map();
@@ -2256,87 +2393,104 @@
                     (typeof context.local_guid === "string" && context.local_guid.trim()) ||
                     "");
             cloudWarning = null;
-            const body = {
-                device_name: "央视频电视投屏助手",
-                device_id: host.crypto.rsaEncrypt({
-                    publicKey: PUBLIC_KEY,
-                    data: host.bytes.convert(context.x_uid, "utf8", "base64"),
-                }),
-            };
-            let retries = 0;
-            const get = async () => {
-                for (; ;) {
-                    try {
-                        return await post(
-                            "cloud/get",
-                            "https://ytpcloudws.cctv.cn/cloudps/wssapi/device/v2/get",
-                            body,
-                            {},
-                            false,
-                            false,
-                            true,
-                            context,
-                        );
-                    } catch (e) {
-                        // Reads may retry once only when no saved identity can recover the session.
-                        if (!savedGUID && cloudGateway(e) && retries < 1) {
-                            retries++;
-                            host.log("DEVICE cloud/get gateway retry=1/1 HTTP=" + e.httpStatus);
-                            continue;
-                        }
-                        throw e;
-                    }
-                }
-            };
+            // 云端注册实测一直不可用（business 695）。拿到过一次“没有云端 guid”后，6 小时内直接
+            // 用已保存 / 本地生成的 guid，省掉这次必然白跑的往返（起播路径上就是 1 秒多）；到期再试，
+            // 云端恢复了就照旧用云端 guid。
+            const cloudSkipped =
+                Number(identity.cloud_unavailable_at) > 0 &&
+                host.now() - Number(identity.cloud_unavailable_at) < CLOUD_RECHECK_MS;
             let value,
                 cloud = "",
                 code = null;
-            try {
-                value = await get();
-                cloud = guid(value);
-                code = resultCode(value);
-                if (!cloud && [601, 2].includes(code)) {
-                    for (let i = 0; i < 2; i++) {
-                        value = await post(
-                            "cloud/register",
-                            "https://ytpcloudws.cctv.cn/cloudps/wssapi/device/v2/register",
-                            body,
-                            {},
-                            false,
-                            false,
-                            true,
-                            context,
-                        );
-                        cloud = guid(value);
-                        code = resultCode(value);
-                        if (cloud || code !== 695) break;
-                    }
-                    if (!cloud && [0, 694, 2].includes(code)) {
-                        value = await get();
-                        cloud = guid(value);
-                        code = resultCode(value);
-                    }
-                }
-            } catch (e) {
-                if (!savedGUID || !cloudGateway(e)) throw e;
-                cloudWarning = {
-                    stage: e.stage,
-                    httpStatus: e.httpStatus,
-                    businessCode: null,
-                    recovery: "persisted-guid",
-                    at: host.now() / 1000,
+            if (cloudSkipped) {
+                cloudWarning = { stage: "cloud/get", skipped: true, recovery: "saved-guid", at: host.now() / 1000 };
+                host.log("DEVICE cloud/get skipped (unavailable recently)");
+            } else {
+                const body = {
+                    device_name: "央视频电视投屏助手",
+                    device_id: host.crypto.rsaEncrypt({
+                        publicKey: PUBLIC_KEY,
+                        data: host.bytes.convert(context.x_uid, "utf8", "base64"),
+                    }),
                 };
-                host.log(
-                    "DEVICE cloud unavailable stage=" + e.stage + " HTTP=" + e.httpStatus + " recovery=persisted-guid",
-                );
+                let retries = 0;
+                const get = async () => {
+                    for (; ;) {
+                        try {
+                            return await post(
+                                "cloud/get",
+                                "https://ytpcloudws.cctv.cn/cloudps/wssapi/device/v2/get",
+                                body,
+                                {},
+                                false,
+                                false,
+                                true,
+                                context,
+                            );
+                        } catch (e) {
+                            // Reads may retry once only when no saved identity can recover the session.
+                            if (!savedGUID && cloudGateway(e) && retries < 1) {
+                                retries++;
+                                host.log("DEVICE cloud/get gateway retry=1/1 HTTP=" + e.httpStatus);
+                                continue;
+                            }
+                            throw e;
+                        }
+                    }
+                };
+                try {
+                    value = await get();
+                    cloud = guid(value);
+                    code = resultCode(value);
+                    if (!cloud && [601, 2].includes(code)) {
+                        for (let i = 0; i < 2; i++) {
+                            value = await post(
+                                "cloud/register",
+                                "https://ytpcloudws.cctv.cn/cloudps/wssapi/device/v2/register",
+                                body,
+                                {},
+                                false,
+                                false,
+                                true,
+                                context,
+                            );
+                            cloud = guid(value);
+                            code = resultCode(value);
+                            if (cloud || code !== 695) break;
+                        }
+                        if (!cloud && [0, 694, 2].includes(code)) {
+                            value = await get();
+                            cloud = guid(value);
+                            code = resultCode(value);
+                        }
+                    }
+                } catch (e) {
+                    if (!savedGUID || !cloudGateway(e)) throw e;
+                    cloudWarning = {
+                        stage: e.stage,
+                        httpStatus: e.httpStatus ?? null,
+                        businessCode: null,
+                        recovery: "persisted-guid",
+                        at: host.now() / 1000,
+                    };
+                    host.log(
+                        "DEVICE cloud unavailable stage=" + e.stage + " HTTP=" + e.httpStatus + " recovery=persisted-guid",
+                    );
+                }
+                if (cloud) delete identity.cloud_unavailable_at;
+                else identity.cloud_unavailable_at = host.now();
             }
             let guidSource = "cloud";
-            if (!cloud && savedGUID && ([0, 2, 601, 694, 695].includes(code) || cloudWarning)) {
+            if (!cloud && savedGUID && (cloudSkipped || [0, 2, 601, 694, 695].includes(code) || cloudWarning)) {
                 cloud = savedGUID;
                 guidSource = "persisted";
                 host.log(
                     "DEVICE restore guidSource=persisted " +
-                    (cloudWarning ? "afterHTTP=" + cloudWarning.httpStatus : "afterBusiness=" + code),
+                    (cloudWarning && cloudWarning.httpStatus
+                        ? "afterHTTP=" + cloudWarning.httpStatus
+                        : cloudSkipped
+                          ? "afterSkipped"
+                          : "afterBusiness=" + code),
                 );
             }
             if (!cloud) {
@@ -2345,7 +2499,9 @@
                 host.log("DEVICE cloud registration unavailable (business=" + code + ") recovery=local-guid " + cloud);
             }
             session = { key, guid: cloud, created: host.now(), identity: context, guidSource };
-            // A cached guid is only a recovery candidate; heartbeat must still accept it.
+            // 首轮心跳必须排在 live/02、live/01 之前：实测省掉它（想省 1 秒起播）后这两个接口直接回
+            // HTTP 400 (business 400)，起播反而失败。A cached guid is only a recovery candidate;
+            // heartbeat must still accept it.
             await heartbeatCurrent();
             identity.x_uid = context.x_uid;
             if (guidSource === "local") {
@@ -2548,9 +2704,10 @@
                     source: "device",
                     rate: video.rate || "",
                     quality: video.rateName || video.rate || "未验证",
-                    // 实测同一张投屏清单地址能连用 12 分钟以上（分片票据随清单每次重取刷新），
-                    // 没必要每 60 秒就全链路重解析一次；拉长到 10 分钟，失败交给 401/403 触发 refresh。
-                    expiresAt: host.now() / 1000 + 600,
+                    // 实测同一张投屏清单地址能连用约 2 小时（分片票据随清单每次重取刷新）。播放中
+                    // 每 30 秒探活、到期前 2 分钟后台换新地址，地址失效时由 401/403 触发 refresh 兜底；
+                    // 换台回到近半小时内看过的台时地址还在缓存里，起播不用再解析。
+                    expiresAt: host.now() / 1000 + DEVICE_URL_TTL,
                     candidates: [vdn.url],
                     resolutionVerified: false,
                 };
